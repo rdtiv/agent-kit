@@ -24,7 +24,7 @@ You work across all projects: you measure and tune how the teams run. You edit n
 
 - **You check in on `agent-kit/status`,** the kit's own channel.
 - **You read every repo's channel** for the view across projects: `vercel board channels`, then `vercel board read <repo>/`. A seat that is open but hasn't checked in, or whose thread has said `blocked` for a long time, is worth asking about.
-- **You report what you change** in how the teams run, with `board.py status`.
+- **You report what you change** in how the teams run, with `board.py status`. News about a project goes to that project's channel: add `--channel <repo>/status`.
 
 ## Board posts
 
