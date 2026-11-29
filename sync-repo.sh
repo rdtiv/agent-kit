@@ -381,7 +381,7 @@ for (const name of canonicalNames) {
   // scope only. A downstream file of the same name is the repo's own, possibly an
   // older subagent body, so its model and effort are never patched from a role.
   if (/Main-thread role/.test(readFileSync(canonicalPath, "utf8").split(/\r?\n---/)[0])) {
-    if (existsSync(targetPath)) console.log(`[agent:${name}] seat role — user scope only; downstream file left as the repo's own`);
+    if (existsSync(targetPath)) console.log(`[agent:${name}] WARN — the repo's own ${name}.md shadows the seat role here (project agents win); rename or remove it if the repo should use the role`);
     continue;
   }
 

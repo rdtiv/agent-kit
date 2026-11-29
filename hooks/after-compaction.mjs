@@ -7,6 +7,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 let input = {};
 try {
@@ -16,9 +17,15 @@ try {
 }
 // A synced repo's cloud session has no ~/.claude install: pointing it at missing
 // files would only cost it turns, so say nothing there.
-if (!existsSync(join(homedir(), ".claude", "scripts", "seat.py"))) process.exit(0);
+const kit = join(homedir(), ".claude");
+if (!existsSync(join(kit, "scripts", "seat.py"))) process.exit(0);
+// A synced repo carries its own copy of this hook; when the user-scope copy is
+// installed too, let that one speak, so the note is never added twice.
+const self = fileURLToPath(import.meta.url);
+if (self !== join(kit, "hooks", "after-compaction.mjs") && existsSync(join(kit, "hooks", "after-compaction.mjs"))) process.exit(0);
 
 const role = typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type)
+  && existsSync(join(kit, "charters", `${input.agent_type}.md`))
   ? input.agent_type
   : null;
 const lines = [

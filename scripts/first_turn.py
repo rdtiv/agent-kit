@@ -72,7 +72,8 @@ def main() -> None:
 
     seats: dict[str, list[int]] = defaultdict(list)
     workers: dict[str, list[int]] = defaultdict(list)
-    for proj in transcript_dirs(repo_root(args.project)):
+    root = repo_root(args.project)
+    for proj in transcript_dirs(root):
         for path in proj.rglob("*.jsonl"):
             if path.stat().st_mtime < since.timestamp():
                 continue
@@ -86,7 +87,8 @@ def main() -> None:
                 workers["all"].append(tokens)
                 workers[agent_type(path)].append(tokens)
             else:
-                where = "app/" if cwd.rstrip("/").endswith("/app") else "root"
+                rel = Path(cwd).relative_to(root).parts if cwd.startswith(str(root)) else ()
+                where = f"{rel[0]}/" if rel and rel[0] != ".claude" else "root"
                 seats["all"].append(tokens)
                 seats[where].append(tokens)
 

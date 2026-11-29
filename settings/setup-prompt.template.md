@@ -91,6 +91,12 @@ agent bodies.
 <!-- include:agents/reproducer.md -->
 ```
 
+### `~/.claude/agents/drafter.md`
+
+```markdown
+<!-- include:agents/drafter.md -->
+```
+
 ### `~/.claude/hooks/after-compaction.mjs`
 
 ```javascript
@@ -172,8 +178,11 @@ start) and confirm the new types appear when spawning agents.
 
 ## Notes & expected behavior
 
-- If an older install left an `agent-model-guard` entry in `settings.json`, remove
-  it and delete `~/.claude/hooks/agent-model-guard.mjs`: that hook is retired.
+- Updating an older install: delete every path listed in the repo's
+  `settings/retired.md` under `~/.claude/` (among them `rules/claude-infra-delegation.md`,
+  `commands/mission.md`, `agents/documentarian.md` and `hooks/agent-model-guard.mjs`),
+  and remove the `agent-model-guard` entry from `settings.json`. Two rules loaded side
+  by side contradict each other.
 - Inside a workflow script, pin a helper with `agentType:`, not `model:`. The
   definition then sets both the model and the effort.
 - Start a seat in its role with `claude --agent <role> -n <seat>`.

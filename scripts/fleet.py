@@ -77,7 +77,7 @@ def read_transcript(path: Path) -> dict:
                 if c.get("type") == "system" and c.get("subtype") == "compact_boundary":
                     out["compactions"] += 1
                     out["pre_tokens"].append((c.get("compactMetadata") or {}).get("preTokens"))
-                continue
+                    continue
             if '"type":"assistant"' not in line:
                 continue
             try:

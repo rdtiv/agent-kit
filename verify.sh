@@ -298,9 +298,11 @@ fi
 
 section "after-compaction hook"
 AC="$DIR/hooks/after-compaction.mjs"
-ACH="$SCRATCH/achome"; mkdir -p "$ACH/.claude/scripts"; : > "$ACH/.claude/scripts/seat.py"
+ACH="$SCRATCH/achome"; mkdir -p "$ACH/.claude/scripts" "$ACH/.claude/charters"; : > "$ACH/.claude/scripts/seat.py"; : > "$ACH/.claude/charters/cos.md"
 out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$ACH" node "$AC"); rc=$?
 [ $rc -eq 0 ] && printf '%s' "$out" | grep -q 'charters/cos.md' && ok "names the seat's own charter" || bad "after-compaction did not name charters/cos.md: $out"
+out=$(printf '%s' '{"source":"compact","agent_type":"scout"}' | HOME="$ACH" node "$AC")
+printf '%s' "$out" | grep -q 'charters/scout.md' && bad "after-compaction named a charter that does not exist" || ok "a role without a charter gets the general line"
 out=$(printf '%s' '{"source":"compact"}' | HOME="$ACH" node "$AC")
 printf '%s' "$out" | grep -q 'seat.py' && ok "without a role, still points at the handoff" || bad "after-compaction without a role: $out"
 out=$(printf '%s' '{"source":"compact","agent_type":"../../etc"}' | HOME="$ACH" node "$AC")
