@@ -88,9 +88,28 @@ def role_of(rec: dict) -> str | None:
                         except ValueError:
                             role = None
                         break
+    if not role and rec.get("cwd"):
+        role = _settings_role(rec["cwd"])
     if not isinstance(role, str) or not ROLE.match(role) or role == "catalogue":
         return None
     return role if (HOME / "charters" / f"{role}.md").exists() else None
+
+
+def _settings_role(cwd: str) -> str | None:
+    """The default role a repo's .claude/settings.local.json or settings.json names."""
+    here = Path(cwd)
+    for folder in (here, *here.parents):
+        for name in ("settings.local.json", "settings.json"):
+            f = folder / ".claude" / name
+            try:
+                agent = json.loads(f.read_text()).get("agent")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if agent:
+                return agent
+        if (folder / ".git").exists():
+            break
+    return None
 
 
 def _derived(rec: dict, project: str) -> str | None:
@@ -116,11 +135,15 @@ def seat_name(rec: dict, project: str, others: list[dict] | None = None) -> str 
         return None
     if others is None:
         others = live_sessions(exclude=rec.get("sessionId"))
+    mine = rec.get("startedAt") or 0
     for o in others:
-        if o.get("cwd") and project_name(o["cwd"]) == project:
-            taken = o["name"] if o.get("nameSource") == "user" and o.get("name") else _derived(o, project)
-            if taken == name:
-                return None
+        if not o.get("cwd") or project_name(o["cwd"]) != project:
+            continue
+        if o.get("nameSource") == "user" and o.get("name"):
+            if o["name"] == name:
+                return None  # a name given with -n always wins
+        elif _derived(o, project) == name and (o.get("startedAt") or 0) < mine:
+            return None  # the older unnamed seat keeps the role's name
     return name
 
 
@@ -130,8 +153,8 @@ def live_sessions(exclude: str | None = None) -> list[dict]:
     for f in (HOME / "sessions").glob("*.json"):
         try:
             s = json.loads(f.read_text())
-        except ValueError:
-            continue
+        except (OSError, ValueError):
+            continue  # a session that ended while this ran
         pid = int(s.get("pid", 0) or 0)
         if s.get("sessionId") and s.get("sessionId") != exclude and pid > 0:
             try:
@@ -172,7 +195,7 @@ def main() -> None:
     for k, v in out.items():
         print(f"{k}: {v}")
     if not name:
-        print("note: this session has no seat name: no -n, and no seat role, or another live seat")
+        print("note: this session has no seat name: no -n, and no seat role, or an older live seat")
         print("already holds the role's name. Run /rename <seat> first.")
 
 

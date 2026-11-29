@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import HOME, WINDOW, alive, find_transcripts, read_transcript  # noqa: E402
-from seat import HANDOFFS, project_name, seat_name, session_record  # noqa: E402
+from seat import HANDOFFS, live_sessions, project_name, seat_name, session_record  # noqa: E402
 
 FULL = 90.0  # percent of the window at which a seat should already have been cleared
 KEEP = 100  # readings kept in the record
@@ -65,6 +65,7 @@ def clock(d: datetime | None, now: datetime) -> str:
 def seats(project: str) -> list[dict]:
     """Every live session whose working folder belongs to this project."""
     rows = []
+    everyone = live_sessions()
     for f in sorted((HOME / "sessions").glob("*.json")):
         try:
             s = json.loads(f.read_text())
@@ -75,7 +76,8 @@ def seats(project: str) -> list[dict]:
             continue
         main_t, subs = find_transcripts(s["sessionId"])
         t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "last": None}
-        name = seat_name(s, project) or s.get("name") or s["sessionId"][:8]
+        others = [o for o in everyone if o.get("sessionId") != s.get("sessionId")]
+        name = seat_name(s, project, others) or s.get("name") or s["sessionId"][:8]
         handoff = HANDOFFS / project / f"{name}.md"
         rows.append({
             "id": s["sessionId"], "name": name, "status": s.get("status"),
@@ -133,7 +135,7 @@ def main() -> None:
     project, root = project_name(cwd), repo_root(cwd)
     seat = seat_name(rec, project)
     if not seat:
-        print("error: this session has no seat name (no -n, and no seat role). Run /rename <seat> first.", file=sys.stderr)
+        print("error: this session has no seat name (no -n, no seat role, or an older live seat holds the role's name). Run /rename <seat> first.", file=sys.stderr)
         raise SystemExit(1)
     record = HANDOFFS / project / "briefings" / f"{seat}.json"
     readings = json.loads(record.read_text())["readings"] if record.exists() else []
