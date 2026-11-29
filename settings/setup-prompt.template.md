@@ -30,7 +30,7 @@ working-tree-destroying git outside a worktree or scratch path.
    existing `PreToolUse` array rather than replacing it), and re-validate that
    the result parses as JSON.
 4. **Write** the section in **Part 3** to
-   `~/.claude/rules/claude-infra-delegation.md`, overwriting it wholesale if
+   `~/.claude/rules/agent-kit-coordination.md`, overwriting it wholesale if
    it already exists — `~/.claude/rules/*.md` is auto-loaded by Claude Code
    at user scope, so this file needs no entry in `CLAUDE.md`. This file is
    OWNED by claude-infra: always overwrite it completely, and never write the
@@ -121,10 +121,10 @@ append to an existing `PreToolUse` array):
 For a **repo-level** install, the command uses the project path instead:
 `node "${CLAUDE_PROJECT_DIR:-$PWD}/.claude/hooks/git-destruction-guard.mjs"`.
 
-## Part 3 — doctrine (write to `~/.claude/rules/claude-infra-delegation.md`)
+## Part 3 — the rule (write to `~/.claude/rules/agent-kit-coordination.md`)
 
 ```markdown
-<!-- include:settings/delegation-rule.md -->
+<!-- include:settings/coordination-rule.md -->
 ```
 
 ## Part 4 — verification

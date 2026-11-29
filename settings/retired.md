@@ -25,3 +25,4 @@ hooks/session-protocol.sh
 commands/orchestrate.md
 agents/documentarian.md
 hooks/agent-model-guard.mjs
+rules/claude-infra-delegation.md

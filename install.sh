@@ -84,8 +84,8 @@ node "$DIR/settings/merge-hook.mjs"
 # present?" guard, which made every update after the first a silent no-op — the
 # doctrine on an installed machine could never change again. That is the bug
 # this replaces; do not reintroduce a conditional here.
-cp -f "$DIR/settings/delegation-rule.md" "$HOME/.claude/rules/claude-infra-delegation.md"
-echo "doctrine written to ~/.claude/rules/claude-infra-delegation.md"
+cp -f "$DIR/settings/coordination-rule.md" "$HOME/.claude/rules/agent-kit-coordination.md"
+echo "rule written to ~/.claude/rules/agent-kit-coordination.md"
 
 # Legacy installs: warn, never migrate. The old section has no reliable end
 # boundary — on a real machine it is followed by the operator's own preferences
@@ -95,7 +95,7 @@ if grep -q "^## Delegation & session modes" "$HOME/.claude/CLAUDE.md" 2>/dev/nul
   cat <<'WARN'
 
   ! ~/.claude/CLAUDE.md still contains a legacy "## Delegation & session modes"
-    section. Doctrine now ships as ~/.claude/rules/claude-infra-delegation.md,
+    section. The rule now ships as ~/.claude/rules/agent-kit-coordination.md,
     so that section is a stale second copy and will be loaded alongside it.
     Delete it by hand — this installer will not touch your CLAUDE.md.
 
@@ -104,7 +104,7 @@ fi
 
 # Post-install sanity: did the copy actually land, and is settings.json still valid?
 for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
-         "$HOME/.claude/rules/claude-infra-delegation.md"; do
+         "$HOME/.claude/rules/agent-kit-coordination.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('settings.json valid')"

@@ -354,13 +354,13 @@ section "doctrine propagation (scratch repo + scratch HOME)"
 REPO="$SCRATCH/repo"; mkdir -p "$REPO"
 cp -R "$DIR"/. "$REPO"/ 2>/dev/null
 rm -rf "$REPO/.git" "$REPO/.claude"
-RULE_SRC="$REPO/settings/delegation-rule.md"
+RULE_SRC="$REPO/settings/coordination-rule.md"
 
 H1="$SCRATCH/home1"; mkdir -p "$H1"
 if CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
 else bad "fresh install failed: $(tail -3 "$SCRATCH/i1.log")"; fi
 [ -d "$H1/.claude/rules" ] && ok "rules/ created" || bad "rules/ not created"
-diff -q "$RULE_SRC" "$H1/.claude/rules/claude-infra-delegation.md" >/dev/null 2>&1 \
+diff -q "$RULE_SRC" "$H1/.claude/rules/agent-kit-coordination.md" >/dev/null 2>&1 \
   && ok "doctrine matches source" || bad "doctrine differs from source"
 [ -f "$H1/.claude/CLAUDE.md" ] && bad "installer created a CLAUDE.md" || ok "CLAUDE.md untouched (absent)"
 
@@ -390,7 +390,7 @@ after2=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 # The regression the rules-file move exists to fix.
 printf '\n- SENTINEL BULLET\n' >> "$RULE_SRC"
 CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
-grep -q "SENTINEL BULLET" "$H2/.claude/rules/claude-infra-delegation.md" \
+grep -q "SENTINEL BULLET" "$H2/.claude/rules/agent-kit-coordination.md" \
   && ok "an edited rule file reaches an installed machine" \
   || bad "edit did NOT propagate — the bug this replaced"
 
@@ -451,6 +451,7 @@ grep -qi 'removed' "$SCRATCH/mh2.log" && bad "second merge-hook run reported fur
 section "install.sh migrates the old layout (scratch HOME)"
 H4="$SCRATCH/home4"; mkdir -p "$H4/.claude/hooks"
 printf '// retired\n' > "$H4/.claude/hooks/agent-model-guard.mjs"
+mkdir -p "$H4/.claude/rules"; printf -- '- old rule\n' > "$H4/.claude/rules/claude-infra-delegation.md"
 printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$H4/.claude/hooks/session-protocol.sh"
 cat > "$H4/.claude/settings.json" <<'JSON'
 {
@@ -466,6 +467,8 @@ CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log"
   || ok "install.sh removed retired session-protocol.sh"
 [ -f "$H4/.claude/hooks/agent-model-guard.mjs" ] && bad "install.sh left the retired agent-model-guard.mjs in place" \
   || ok "install.sh removed the retired agent-model-guard.mjs"
+[ -f "$H4/.claude/rules/claude-infra-delegation.md" ] && bad "install.sh left the old rule loaded beside the new one" \
+  || ok "install.sh removed the old claude-infra-delegation.md rule"
 grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json still references session-protocol after install.sh" \
   || ok "install.sh stripped session-protocol from settings.json"
 
