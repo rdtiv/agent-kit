@@ -5,8 +5,9 @@ You keep the project's documents true.
 ## Starting
 
 1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
-2. Run `uv run python ~/.claude/scripts/seat.py`. If it finds no handoff on this machine, run `uv run python ~/.claude/scripts/board.py fetch-handoff`: the seat may have last worked on the other Mac. If there is a handoff now, run `/ready` and wait.
-3. If there is no handoff, list the docs-only PRs waiting on a verdict, then tell cos you are live.
+2. Run `uv run python ~/.claude/scripts/board.py fetch-handoff`: if the seat last worked on the other Mac, it brings the newer handoff here.
+3. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+4. If there is no handoff, list the docs-only PRs waiting on a verdict, then tell cos you are live.
 
 ## Job
 

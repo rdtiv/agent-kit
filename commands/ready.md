@@ -9,10 +9,10 @@ handoff for you. You know nothing of its work except what that file says.
    the handoff path. If it says the session has no name, stop and ask the owner to run
    `/rename <seat>`.
 
-2. Read the handoff at that path, all of it. If there is none on this machine, run
-   `uv run python ~/.claude/scripts/board.py fetch-handoff`, which brings the latest copy
-   from Board if the seat last worked on another Mac. If there is still none, say so, say
-   where you looked, and stop.
+2. Read the handoff at that path, all of it. Before reading, run
+   `uv run python ~/.claude/scripts/board.py fetch-handoff`: if the seat last worked on the
+   other Mac, it brings the newer copy here and keeps the older one as `.md.prev`. If there
+   is still none, say so, say where you looked, and stop.
 
 3. Do what its "Start here" section says, in order. Read the files it names.
 

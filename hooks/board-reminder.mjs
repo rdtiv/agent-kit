@@ -55,7 +55,7 @@ for (let i = lines.length - 1; i >= 0; i--) {
   for (const part of content) {
     if (part?.type !== "tool_use") continue;
     const cmd = typeof part.input?.command === "string" ? part.input.command : "";
-    if (cmd.includes("board.py")) posted = true;
+    if (/board\.py\s+status\b/.test(cmd) && !/\bgit\b/.test(cmd)) posted = true;
     else if (REAL_WORK.has(part.name) || (part.name === "Bash" && REAL_SHELL.test(cmd))) work++;
   }
   if (posted) break;

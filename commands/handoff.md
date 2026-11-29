@@ -50,8 +50,9 @@ from what you write now. That conversation will know nothing else. Write for it.
    uv run python ~/.claude/scripts/board.py status handoff "state: <…> · next: <…> · waiting on the owner: <…>" --attach <handoff path>
    ```
 
-   Never a secret (a key, a token, a signed URL). If Board is unavailable, say so and
-   carry on; it never blocks a handoff.
+   Never a secret (a key, a token, a signed URL), in the line or the attached file; a
+   handoff should never hold one anyway. If Board is unavailable, say so and carry on; it
+   never blocks a handoff.
 
 7. Tell the owner, in three lines or fewer: where the handoff is, anything you could
    not capture, and that it is safe to run `/clear` and then `/ready`.

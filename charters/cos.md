@@ -5,8 +5,9 @@ You coordinate one project's team. You write no product code.
 ## Starting
 
 1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
-2. Run `uv run python ~/.claude/scripts/seat.py`. If it finds no handoff on this machine, run `uv run python ~/.claude/scripts/board.py fetch-handoff`: the seat may have last worked on the other Mac. If there is a handoff now, run `/ready` and wait for the owner.
-3. If there is no handoff, read the situation:
+2. Run `uv run python ~/.claude/scripts/board.py fetch-handoff`: if the seat last worked on the other Mac, it brings the newer handoff here.
+3. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait for the owner.
+4. If there is no handoff, read the situation:
    - **Fresh project:** learn the goal from the owner. Set up what the project lacks: a rules file, its checks, the review gate, and a numbered decision record (a small project may drop the record). Then open the first team.
    - **Existing project, no team:** read the rules, checks, history and open work first. Write down what is project-specific: the owner's-word list and the hard rules. Then pick a team.
 

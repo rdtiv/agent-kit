@@ -25,7 +25,10 @@ seat), --dry-run (print, run nothing)
 CLI behaviour relied on, from the Vercel CLI 68.0.0 docs (vercel.com/docs/board/cli-reference)
 and a live test, both 2026-11-29: `channels create` leaves an existing channel as it is;
 `post <message-id>` replies in that message's thread; `post --json` returns
-{"message": {"id": ...}}; `label <id> k=v --as <profile>` changes a message the profile wrote.
+{"message": {"id": ...}}; `label <id> k=v --as <profile>` changes a message the profile wrote;
+`read <channel> --label k=v --json` returns {"threads": [{"message": {"id", "labels"}}]};
+`read <id> --json` returns {"message", "replies"}, each message with "createdAt" and
+"attachments": [{"id", "name"}]; `download <attachment-id> <path>` saves one.
 """
 
 from __future__ import annotations
@@ -95,11 +98,13 @@ def message_id(out: str) -> str | None:
 
 
 def fetch_handoff(project: str, seat: str, channel: str, dry: bool) -> None:
-    """Bring the latest handoff attached on Board to this machine, if it has none."""
+    """Bring the latest handoff attached on Board to this machine when it is newer than the copy here.
+
+    A thread closed by checkout (closed=true on its first post) is skipped, so a seat
+    that was wound down is not revived. A newer copy from Board replaces the local file
+    only after the local one is kept beside it as <seat>.md.prev.
+    """
     local = HANDOFFS / project / f"{seat}.md"
-    if local.exists():
-        print(f"board: a handoff is already here ({local}); nothing fetched")
-        return
     rc, out = vercel(["read", channel, "--label", f"seat={seat}", "--limit", "20", "--json"], dry)
     if rc != 0 or dry:
         if not dry:
@@ -110,22 +115,40 @@ def fetch_handoff(project: str, seat: str, channel: str, dry: bool) -> None:
     except (ValueError, AttributeError):
         threads = []
     best: tuple[str, str] | None = None  # (createdAt, attachment id)
-    for t in threads:
-        root = (t.get("message") or {}).get("id") if isinstance(t, dict) else None
-        if not root:
+    for t in threads if isinstance(threads, list) else []:
+        root = t.get("message") if isinstance(t, dict) else None
+        if not isinstance(root, dict) or not root.get("id"):
             continue
-        rc, body = vercel(["read", root, "--json"], dry)
+        if (root.get("labels") or {}).get("closed") == "true":
+            continue
+        rc, body = vercel(["read", root["id"], "--json"], dry)
         try:
             thread = json.loads(body)
         except ValueError:
             continue
-        for msg in [thread.get("message") or {}, *(thread.get("replies") or [])]:
+        if not isinstance(thread, dict):
+            continue
+        replies = thread.get("replies") if isinstance(thread.get("replies"), list) else []
+        for msg in [thread.get("message"), *replies]:
+            if not isinstance(msg, dict):
+                continue
             for att in msg.get("attachments") or []:
-                if att.get("name") == f"{seat}.md" and msg.get("createdAt", "") > (best[0] if best else ""):
-                    best = (msg.get("createdAt", ""), att.get("id"))
+                if not isinstance(att, dict) or att.get("name") != f"{seat}.md" or not isinstance(att.get("id"), str):
+                    continue
+                when = str(msg.get("createdAt") or "")
+                if when > (best[0] if best else ""):
+                    best = (when, att["id"])
     if not best:
-        print(f"board: no handoff for {seat} on {channel}")
+        print(f"board: no open handoff for {seat} on {channel}")
         return
+    if local.exists():
+        mine = datetime.fromtimestamp(local.stat().st_mtime).astimezone().isoformat()
+        board_at = datetime.fromisoformat(best[0].replace("Z", "+00:00")).astimezone().isoformat()
+        if mine >= board_at:
+            print(f"board: the handoff here is the newest ({local})")
+            return
+        local.rename(local.with_suffix(".md.prev"))
+        print(f"board: Board has a newer handoff; the copy here is kept as {local.with_suffix('.md.prev')}")
     local.parent.mkdir(parents=True, exist_ok=True)
     rc, out = vercel(["download", best[1], str(local)], dry)
     print(f"board: fetched the handoff of {best[0][:16]} to {local}" if rc == 0 else f"board: download failed: {out[:200]}")
@@ -207,6 +230,8 @@ def main() -> None:
             print(f"board: status needs a state ({', '.join(sorted(STATES))}) and a line")
             return
         extra = ["--attach", attach] if attach and Path(attach).is_file() else []
+        if attach and not extra:
+            print(f"board: {attach} is not a file, so the post goes without it")
         rc, out = vercel(["post", target, f"[{seat}] {line}", "--as", seat, "--label", f"state={state}",
                           "--label", f"seat={seat}", *extra], dry)
         print(f"board: {state} posted" if rc == 0 else f"board: post failed: {out[:300]}")
@@ -219,13 +244,18 @@ def main() -> None:
     if rc == 0:
         if known.get("thread"):
             set_root_state(known["thread"], seat, "off", dry)
+            vercel(["label", known["thread"], "closed=true", "--as", seat], dry)  # fetch-handoff skips it
         if not dry:
             tf.unlink(missing_ok=True)
             handoff = HANDOFFS / project / f"{seat}.md"
             if handoff.exists():
                 closed = HANDOFFS / project / "closed"
                 closed.mkdir(parents=True, exist_ok=True)
-                dest = closed / f"{datetime.now().strftime('%Y-%m-%d')}-{seat}.md"
+                dest = closed / f"{datetime.now().strftime('%Y-%m-%d-%H%M')}-{seat}.md"
+                n = 2
+                while dest.exists():
+                    dest = closed / f"{datetime.now().strftime('%Y-%m-%d-%H%M')}-{seat}-{n}.md"
+                    n += 1
                 handoff.rename(dest)
                 print(f"board: handoff moved to {dest}")
         print(f"board: {seat} checked out")
