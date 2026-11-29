@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import HOME, WINDOW, alive, find_transcripts, read_transcript  # noqa: E402
-from seat import HANDOFFS, project_name, session_record  # noqa: E402
+from seat import HANDOFFS, project_name, seat_name, session_record  # noqa: E402
 
 FULL = 90.0  # percent of the window at which a seat should already have been cleared
 KEEP = 100  # readings kept in the record
@@ -75,7 +75,7 @@ def seats(project: str) -> list[dict]:
             continue
         main_t, subs = find_transcripts(s["sessionId"])
         t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "last": None}
-        name = s.get("name") or s["sessionId"][:8]
+        name = seat_name(s, project) or s.get("name") or s["sessionId"][:8]
         handoff = HANDOFFS / project / f"{name}.md"
         rows.append({
             "id": s["sessionId"], "name": name, "status": s.get("status"),
@@ -129,7 +129,7 @@ def main() -> None:
     if not rec:
         print("error: could not find the Claude Code session that ran this", file=sys.stderr)
         raise SystemExit(1)
-    seat = rec.get("name") if rec.get("nameSource") == "user" else None
+    seat = seat_name(rec, project_name(rec.get("cwd") or "."))
     if not seat:
         print("error: this session has no name of its own. Run /rename <seat> first.", file=sys.stderr)
         raise SystemExit(1)

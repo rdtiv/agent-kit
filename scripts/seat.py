@@ -64,13 +64,28 @@ def project_name(cwd: str) -> str:
     return Path(cwd).name
 
 
+def seat_name(rec: dict, project: str) -> str | None:
+    """The seat's name: the one the owner gave it, or else one that follows from its role.
+
+    A session started in a seat role (`claude --agent cos`, or a project whose settings
+    say `"agent": "cos"`) without `-n` is `<project>-<role>`; the ops seat is just `ops`.
+    A role is recognised by its charter in ~/.claude/charters/.
+    """
+    if rec.get("nameSource") == "user" and rec.get("name"):
+        return rec["name"]
+    role = rec.get("agent")
+    if isinstance(role, str) and (HOME / "charters" / f"{role}.md").exists():
+        return "ops" if role == "ops" else f"{project}-{role}"
+    return None
+
+
 def main() -> None:
     rec = session_record()
     if not rec:
         print("error: could not find the Claude Code session that ran this", file=sys.stderr)
         raise SystemExit(1)
-    name = rec.get("name") if rec.get("nameSource") == "user" else None
     project = project_name(rec.get("cwd") or os.getcwd())
+    name = seat_name(rec, project)
     main_t, _ = find_transcripts(rec["sessionId"])
     t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "effort": None}
     path = HANDOFFS / project / f"{name}.md" if name else None
@@ -94,7 +109,7 @@ def main() -> None:
     for k, v in out.items():
         print(f"{k}: {v}")
     if not name:
-        print("note: this session has no name of its own. Run /rename <seat> first.")
+        print("note: this session has no name and no seat role. Run /rename <seat> first.")
 
 
 if __name__ == "__main__":
