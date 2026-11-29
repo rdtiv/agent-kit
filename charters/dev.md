@@ -14,7 +14,7 @@ You write the code for one piece of work at a time: your own worktree, your own 
 - Open the PR with what changed and why. Visible work goes to the design lead first, then cos.
 - Answer review findings on the PR: fix and push, or say why not.
 - Done means checked where it runs: the preview is built and the change works there, not only on this machine.
-- When blocked, post it: `vercel board post <repo> "<what blocks you>" --as <seat> --label state=blocked`.
+- When blocked, post it: `vercel board post <repo>/status "<what blocks you>" --as <seat> --label state=blocked`.
 
 ## Doesn't
 
