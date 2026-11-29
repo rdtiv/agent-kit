@@ -38,6 +38,9 @@ cos chooses a team from here and changes it as the work changes.
 | ops | `ops` | `claude --agent ops -n ops` |
 
 A project sets its default role in `.claude/settings.json`: `"agent": "cos"`, or `"analyst"` in an analysis repository.
+Then plain `claude` in that repo starts the role, and its handoff and briefing use the name `<project>-<role>` (`ops`
+for the ops seat) unless `-n` gives another. Claude Code's own session name stays its default, so a seat that
+peers message is started with `-n` or renamed with `/rename`. A second seat of the same role always needs its own `-n`, such as `<project>-dev2`.
 
 ## Not seats
 

@@ -312,6 +312,24 @@ out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$SCRATCH/nok
 out=$(printf '%s' 'not json' | HOME="$ACH" node "$AC"); rc=$?
 [ $rc -eq 0 ] && [ -z "$out" ] && ok "unparseable input fails open" || bad "after-compaction on bad input: rc=$rc $out"
 
+section "seat names follow from the role"
+SNH="$SCRATCH/seathome"; mkdir -p "$SNH/.claude/charters" "$SNH/.claude/sessions"
+for r in cos ops catalogue; do : > "$SNH/.claude/charters/$r.md"; done; mkdir -p "$SCRATCH/proj"
+sn() { HOME="$SNH" uv run --no-project --quiet python -c 'import json,sys; sys.path.insert(0,sys.argv[1]); from seat import seat_name; print(seat_name(json.loads(sys.argv[2]), "proj", json.loads(sys.argv[3])))' "$DIR/scripts" "$1" "${2:-[]}" 2>&1; }
+got=$(sn '{"nameSource":"user","name":"proj-dev2","agent":"dev"}'); [ "$got" = "proj-dev2" ] && ok "a name the owner gave wins" || bad "seat_name ignored -n: $got"
+got=$(sn '{"nameSource":"derived","name":"dev-5e","agent":"cos"}'); [ "$got" = "proj-cos" ] && ok "an unnamed cos session is <project>-cos" || bad "unnamed cos: $got"
+got=$(sn '{"nameSource":"derived","agent":"ops"}'); [ "$got" = "ops" ] && ok "the ops seat is named ops" || bad "unnamed ops seat: $got"
+got=$(sn '{"nameSource":"derived","agent":"scout"}'); [ "$got" = "None" ] && ok "a non-seat agent gets no seat name" || bad "a helper got a seat name: $got"
+got=$(sn '{"nameSource":"derived","agent":"catalogue"}'); [ "$got" = "None" ] && ok "the catalogue is not a role" || bad "catalogue taken as a role: $got"
+got=$(sn '{"nameSource":"derived","agent":"cos","sessionId":"a"}' '[{"sessionId":"b","cwd":"'"$SCRATCH/proj"'","nameSource":"user","name":"proj-cos"}]')
+[ "$got" = "None" ] && ok "a role name another live seat holds is not derived again" || bad "two seats would share proj-cos: $got"
+got=$(sn '{"nameSource":"derived","agent":"cos","sessionId":"a","startedAt":1}' '[{"sessionId":"b","cwd":"'"$SCRATCH/proj"'","agent":"cos","startedAt":2}]')
+[ "$got" = "proj-cos" ] && ok "the older unnamed seat keeps the role's name" || bad "the older seat lost its name: $got"
+mkdir -p "$SNH/.claude/projects/x"; printf '{"type":"agent-setting","agentSetting":"cos","sessionId":"t1"}\n' > "$SNH/.claude/projects/x/t1.jsonl"
+got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"t1"}'); [ "$got" = "proj-cos" ] && ok "a role set by the repo's default is read from the transcript" || bad "transcript role not read: $got"
+mkdir -p "$SCRATCH/proj/.claude"; printf '{"agent":"ops"}\n' > "$SCRATCH/proj/.claude/settings.json"
+got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"none","cwd":"'"$SCRATCH/proj"'"}'); [ "$got" = "ops" ] && ok "with no transcript row, the repo's settings name the role" || bad "settings role not read: $got"
+
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
   n=$(basename "$f" .md)
