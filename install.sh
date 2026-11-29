@@ -108,6 +108,7 @@ fi
 # Post-install sanity: did the copy actually land, and is settings.json still valid?
 for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/hooks/after-compaction.mjs" \
+         "$HOME/.claude/hooks/board-reminder.mjs" \
          "$HOME/.claude/rules/agent-kit-coordination.md" \
          "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
