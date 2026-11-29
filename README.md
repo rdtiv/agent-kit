@@ -43,7 +43,8 @@ by itself:
 **Nine seat roles.** Each is a main-thread agent with a charter in `charters/`. Start a
 session in a role with `claude --agent <role> -n <seat>`. Or set the repo's default role
 once, `{"agent": "cos"}` in its `.claude/settings.json`, and plain `claude` there starts
-the seat `<project>-cos`: the name follows from the role when you don't give one.
+the role, with its handoff filed as `<project>-cos`. Give `-n` when other seats will message
+it, since peers address a session by its own name.
 
 | Role | Job |
 |---|---|
@@ -309,7 +310,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-134 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+136 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

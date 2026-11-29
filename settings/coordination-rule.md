@@ -10,7 +10,8 @@
 - **Seats.** A project is run by long-lived seats, each started in its role with
   `claude --agent <role> -n <seat>`, one name per seat (`<project>-dev2` for a second
   dev). In a repo whose `.claude/settings.json` sets `"agent": "<role>"`, plain `claude`
-  starts that role as `<project>-<role>`. The charters are in `~/.claude/charters/`.
+  starts that role, and its handoff is filed as `<project>-<role>`. Peers message a seat by
+  its session name, so a seat others must reach is started with `-n` or renamed. The charters are in `~/.claude/charters/`.
   cos coordinates, opens seats and merges. A seat holds a handoff at
   `~/dev/handoffs/<project>/<seat>.md`: write it with `/handoff`, pick it up with `/ready`.
 - **Messages.**

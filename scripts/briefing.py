@@ -129,12 +129,12 @@ def main() -> None:
     if not rec:
         print("error: could not find the Claude Code session that ran this", file=sys.stderr)
         raise SystemExit(1)
-    seat = seat_name(rec, project_name(rec.get("cwd") or "."))
-    if not seat:
-        print("error: this session has no name of its own. Run /rename <seat> first.", file=sys.stderr)
-        raise SystemExit(1)
     cwd = rec.get("cwd") or "."
     project, root = project_name(cwd), repo_root(cwd)
+    seat = seat_name(rec, project)
+    if not seat:
+        print("error: this session has no seat name (no -n, and no seat role). Run /rename <seat> first.", file=sys.stderr)
+        raise SystemExit(1)
     record = HANDOFFS / project / "briefings" / f"{seat}.json"
     readings = json.loads(record.read_text())["readings"] if record.exists() else []
     now = datetime.now().astimezone()

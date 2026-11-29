@@ -313,12 +313,16 @@ out=$(printf '%s' 'not json' | HOME="$ACH" node "$AC"); rc=$?
 [ $rc -eq 0 ] && [ -z "$out" ] && ok "unparseable input fails open" || bad "after-compaction on bad input: rc=$rc $out"
 
 section "seat names follow from the role"
-SNH="$SCRATCH/seathome"; mkdir -p "$SNH/.claude/charters"; : > "$SNH/.claude/charters/cos.md"; : > "$SNH/.claude/charters/ops.md"
-sn() { HOME="$SNH" uv run --no-project --quiet python -c 'import json,sys; sys.path.insert(0,sys.argv[1]); from seat import seat_name; print(seat_name(json.loads(sys.argv[2]), "proj"))' "$DIR/scripts" "$1" 2>&1; }
-[ "$(sn '{"nameSource":"user","name":"proj-dev2","agent":"dev"}')" = "proj-dev2" ] && ok "a name the owner gave wins" || bad "seat_name ignored -n"
-[ "$(sn '{"nameSource":"derived","name":"dev-5e","agent":"cos"}')" = "proj-cos" ] && ok "an unnamed cos session is <project>-cos" || bad "unnamed cos: $(sn '{"nameSource":"derived","agent":"cos"}')"
-[ "$(sn '{"nameSource":"derived","agent":"ops"}')" = "ops" ] && ok "the ops seat is named ops" || bad "unnamed ops seat misnamed"
-[ "$(sn '{"nameSource":"derived","agent":"scout"}')" = "None" ] && ok "a non-seat agent gets no seat name" || bad "a helper was given a seat name"
+SNH="$SCRATCH/seathome"; mkdir -p "$SNH/.claude/charters" "$SNH/.claude/sessions"
+for r in cos ops catalogue; do : > "$SNH/.claude/charters/$r.md"; done; mkdir -p "$SCRATCH/proj"
+sn() { HOME="$SNH" uv run --no-project --quiet python -c 'import json,sys; sys.path.insert(0,sys.argv[1]); from seat import seat_name; print(seat_name(json.loads(sys.argv[2]), "proj", json.loads(sys.argv[3])))' "$DIR/scripts" "$1" "${2:-[]}" 2>&1; }
+got=$(sn '{"nameSource":"user","name":"proj-dev2","agent":"dev"}'); [ "$got" = "proj-dev2" ] && ok "a name the owner gave wins" || bad "seat_name ignored -n: $got"
+got=$(sn '{"nameSource":"derived","name":"dev-5e","agent":"cos"}'); [ "$got" = "proj-cos" ] && ok "an unnamed cos session is <project>-cos" || bad "unnamed cos: $got"
+got=$(sn '{"nameSource":"derived","agent":"ops"}'); [ "$got" = "ops" ] && ok "the ops seat is named ops" || bad "unnamed ops seat: $got"
+got=$(sn '{"nameSource":"derived","agent":"scout"}'); [ "$got" = "None" ] && ok "a non-seat agent gets no seat name" || bad "a helper got a seat name: $got"
+got=$(sn '{"nameSource":"derived","agent":"catalogue"}'); [ "$got" = "None" ] && ok "the catalogue is not a role" || bad "catalogue taken as a role: $got"
+got=$(sn '{"nameSource":"derived","agent":"cos","sessionId":"a"}' '[{"sessionId":"b","cwd":"'"$SCRATCH/proj"'","nameSource":"user","name":"proj-cos"}]')
+[ "$got" = "None" ] && ok "a role name another live seat holds is not derived again" || bad "two seats would share proj-cos: $got"
 
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
