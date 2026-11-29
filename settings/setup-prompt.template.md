@@ -5,7 +5,7 @@
 > no-git fallback — paste it into a Claude Code session on the target machine
 > and say *"execute this"*. Everything needed is inline. Safe to re-run;
 > every step is idempotent. Note: the repo also carries
-> `commands/mission.md` (worktree lifecycle), `commands/review-pinned.md` and
+> `commands/handoff.md`, `ready.md` and `exec-briefing.md` (seats), `commands/review-pinned.md` and
 > `workflows/code-review-pinned.js` (the local review gate) — if installing
 > from this file, copy those from the repo when you can. Without them the
 > `reproducer` agent below installs correctly but nothing invokes it: it exists

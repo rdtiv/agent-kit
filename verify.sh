@@ -73,27 +73,6 @@ gg "allow non-git"                   allow "$R" 'rm -rf build'
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-section "doctrine covers task tracking"
-# The system was silent on the task list while mandating "externalize state to a
-# tracker" — which reads as a substitute, so missions satisfied the instruction
-# via an issue and never opened the task list. These assertions exist so that
-# silence cannot quietly return.
-#
-# orchestrate.md and session-protocol.sh are gone (folded into mission.md), and
-# delegation-rule.md deliberately no longer mentions the task list — it moved to
-# /mission, which loads on demand. commands/mission.md is the sole surviving home
-# for both assertions.
-for f in commands/mission.md; do
-  if grep -qi 'task list' "$DIR/$f"; then ok "$f mentions the task list"
-  else bad "$f no longer mentions the task list"; fi
-done
-if grep -qi 'not.*substitute\|does not substitute\|separate obligation\|different artifact' \
-     "$DIR/commands/mission.md"; then
-  ok "doctrine distinguishes task list from externalized state"
-else
-  bad "doctrine no longer says the task list and externalized state are distinct"
-fi
-
 section "deletion is complete (orchestrate.md, session-protocol.sh)"
 # commands/orchestrate.md and hooks/session-protocol.sh were deleted upstream;
 # their contract folded into commands/mission.md.
@@ -198,17 +177,17 @@ else
     # rename that broke the copy.
     break   # one representative file is enough; the copy is per-directory
   done
-  # Every scripts/ path mission.md tells you to run must actually ship. Scoped to
+  # Every scripts/ path the charters, commands or rule tell you to run must ship. Scoped to
   # `scripts/<name>` references — a passing mention of another file (verify.sh,
   # say) is prose, not an invocation of something that has to travel.
-  refs=$(grep -oE 'scripts/[A-Za-z0-9_.-]+\.sh' "$DIR/commands/mission.md" | sort -u)
+  refs=$(cat "$DIR"/charters/*.md "$DIR"/commands/*.md "$DIR/settings/coordination-rule.md" | grep -oE 'scripts/[A-Za-z0-9_.-]+\.(sh|py)' | sort -u)
   if [ -z "$refs" ]; then
-    bad "mission.md no longer references any scripts/ path — the gate is undocumented"
+    bad "nothing references a scripts/ path — the worktree check is undocumented"
   else
     while IFS= read -r ref; do
       [ -f "$DIR/$ref" ] \
-        && ok "mission.md references $ref, which ships" \
-        || bad "mission.md references $ref but it does not exist"
+        && ok "the kit references $ref, which ships" \
+        || bad "the kit references $ref but it does not exist"
     done <<< "$refs"
   fi
   # And the downstream .gitignore advice has to cover it, or the synced copy is
@@ -315,27 +294,6 @@ else
     [ -e "$DIR/$rel" ] && { bad "settings/retired.md lists $rel, which still exists"; stale=1; }
   done < "$mf"
   [ "$stale" -eq 0 ] && ok "no stale manifest entries"
-fi
-
-section "tier-conditional delegation (mission.md)"
-if grep -q 'Delegation, on Opus' "$DIR/commands/mission.md" \
-   && grep -q 'Delegation, on Fable' "$DIR/commands/mission.md"; then
-  ok "commands/mission.md has both an Opus and a Fable delegation block"
-  opus_block=$(sed -n '/Delegation, on Opus/,/Delegation, on Fable/p' "$DIR/commands/mission.md")
-  fable_block=$(sed -n '/Delegation, on Fable/,/^4\./p' "$DIR/commands/mission.md")
-  # Flatten to single lines first — the prose wraps mid-phrase (e.g. "spawn\n
-  # counts low"), which a line-oriented grep against the raw block would miss.
-  opus_flat=$(printf '%s' "$opus_block" | tr '\n' ' ')
-  fable_flat=$(printf '%s' "$fable_block" | tr '\n' ' ')
-  if [ "$opus_block" != "$fable_block" ] \
-     && printf '%s' "$opus_flat" | grep -qiE 'spawn[[:space:]]+count' \
-     && ! printf '%s' "$fable_flat" | grep -qiE 'spawn[[:space:]]+count'; then
-    ok "Opus and Fable delegation blocks differ on spawn counts"
-  else
-    bad "Opus and Fable delegation blocks no longer differ on spawn counts"
-  fi
-else
-  bad "commands/mission.md missing an Opus and/or Fable delegation block"
 fi
 
 section "agent definitions pin both axes"
@@ -684,7 +642,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   if [ -x "$DOWN/.claude/scripts/landed.sh" ]; then
     ok "sync-repo delivered scripts/landed.sh, executable"
   else
-    bad "scripts/landed.sh did not reach the downstream repo — mission.md would dangle"
+    bad "scripts/landed.sh did not reach the downstream repo — the worktree check would dangle"
   fi
 
   # A repo that tracks .claude/hooks/ gives every mission worktree its own copy.

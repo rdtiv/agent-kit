@@ -96,7 +96,7 @@ ensure(
 );
 
 // The session banner was deleted upstream: ~250 words injected into every session
-// in every repo, restating doctrine that lives in the rules file and /mission.
+// in every repo, restating doctrine that lives in the rules file.
 // Machines installed before that still carry the entry, so retire it on every run.
 remove("session-protocol");
 

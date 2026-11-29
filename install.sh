@@ -17,7 +17,7 @@ cp "$DIR"/hooks/* "$HOME/.claude/hooks/"
 cp "$DIR"/commands/*.md "$HOME/.claude/commands/"
 # scripts/ holds executables the doctrine tells you to RUN (as opposed to hooks,
 # which the harness runs for you). They have to land wherever the doctrine that
-# references them lands, or /mission points at a file that isn't there.
+# references them lands, or a charter points at a file that isn't there.
 find "$DIR/scripts" -maxdepth 1 -type f -exec cp {} "$HOME/.claude/scripts/" \;
 chmod +x "$HOME"/.claude/scripts/* 2>/dev/null || true
 

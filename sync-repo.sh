@@ -235,7 +235,7 @@ echo
 #
 # These are executables the doctrine tells a session to RUN (hooks are what the
 # harness runs on its behalf). They must travel with the doctrine that references
-# them: commands/mission.md points at landed.sh, and a cloud session in a synced
+# them: the charters point at landed.sh, and a cloud session in a synced
 # repo has no claude-infra checkout to fall back on — without this the reference
 # dangles. Root-level scripts were outside every sync path until this existed.
 # ---------------------------------------------------------------------------
@@ -520,7 +520,7 @@ if [ -d "$TARGET_COMMANDS" ] || [ "$WITH_COMMANDS" -eq 1 ]; then
   retire_from "commands"
 else
   echo "  .claude/commands/ does not exist downstream and --with-commands was not passed."
-  echo "  Skipping — cloud sessions in this repo will not see /mission."
+  echo "  Skipping — cloud sessions in this repo will not see the seat commands."
   WARNINGS+=("commands/ absent downstream — pass --with-commands to create it")
 fi
 echo

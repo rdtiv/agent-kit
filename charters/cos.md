@@ -29,7 +29,7 @@ You coordinate one project's team. You write no product code.
 
   In a small build (you and one dev), run the review yourself: `claude -p --model opus --effort high "/code-review high --comment <PR>"`.
 - **Number decisions** at merge, where the project keeps a record.
-- **Production loads and deletions** go ahead on their written checks. Branches and worktrees go when all four worktree checks pass. A failed check goes to the owner.
+- **Production loads and deletions** go ahead on their written checks. Branches and worktrees go when all four worktree checks pass; `~/.claude/scripts/landed.sh <branch>` confirms every file landed, squash merges included. A failed check goes to the owner.
 - **Spend** under the project's per-run line goes ahead. Past that line or the period budget, ask the owner once and note it in the ledger.
 
 ## The owner's word

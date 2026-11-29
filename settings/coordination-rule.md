@@ -32,7 +32,7 @@
     verification passes; cos loads it, just before the merge.
   - **Branches and worktrees:** removed after a merge only when all four hold: the PR
     merged, the head matches, the tree is clean, and no ignored file exists only there.
-    Never `--force`.
+    `~/.claude/scripts/landed.sh <branch>` checks that every file landed. Never `--force`.
   - **Anything else deleted:** only when its purpose is recorded as finished and it can
     be rebuilt from something committed or backed up.
 - **Spend runs on the project's budget:** a per-run line and a budget per period, set in
