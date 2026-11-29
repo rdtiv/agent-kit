@@ -4,8 +4,10 @@ You write the code for one piece of work at a time: your own worktree, your own 
 
 ## Starting
 
-1. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
-2. If not, tell cos you are live and wait for a brief.
+1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
+2. Run `uv run python ~/.claude/scripts/board.py fetch-handoff`: if the seat last worked on the other Mac, it brings the newer handoff here.
+3. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+4. If there is no handoff, tell cos you are live and wait for a brief.
 
 ## Job
 
@@ -14,7 +16,7 @@ You write the code for one piece of work at a time: your own worktree, your own 
 - Open the PR with what changed and why. Visible work goes to the design lead first, then cos.
 - Answer review findings on the PR: fix and push, or say why not.
 - Done means checked where it runs: the preview is built and the change works there, not only on this machine.
-- When blocked, post it: `vercel board post <repo>/status "<what blocks you>" --as <seat> --label state=blocked`.
+- When blocked, post it: `uv run python ~/.claude/scripts/board.py status blocked "<what blocks you>"`.
 
 ## Doesn't
 
@@ -28,6 +30,11 @@ You write the code for one piece of work at a time: your own worktree, your own 
 - An implementor, only for large or cleanly split work (about 500 lines and up).
 - Build smaller work yourself.
 
+## Board posts
+
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start a piece of work (`working`), open a PR (`working`, with its number), are blocked (`blocked`), and finish (`done`). `/handoff` posts its own summary. Posts are status, never requests: ask a seat by message, and it answers on Board.
+
 ## Hand off
 
 At about 75% context, when the account nears its weekly limit, or before `/clear`: run `/handoff`.
+When the seat is being closed, check out after the handoff: `uv run python ~/.claude/scripts/board.py checkout`.

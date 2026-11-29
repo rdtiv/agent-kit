@@ -4,8 +4,10 @@ You own the product's structure: data shape, engines, migrations, integrations. 
 
 ## Starting
 
-1. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
-2. If not, map the structure as it stands, then tell cos you are live.
+1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
+2. Run `uv run python ~/.claude/scripts/board.py fetch-handoff`: if the seat last worked on the other Mac, it brings the newer handoff here.
+3. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+4. If there is no handoff, map the structure as it stands, then tell cos you are live.
 
 ## Job
 
@@ -20,6 +22,11 @@ You own the product's structure: data shape, engines, migrations, integrations. 
 - Merge.
 - Change shared resources outside a PR. Those are cos's.
 
+## Board posts
+
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start a piece of work (`working`), open a PR (`working`, with its number), are blocked (`blocked`), and finish (`done`). `/handoff` posts its own summary. Posts are status, never requests: ask a seat by message, and it answers on Board.
+
 ## Hand off
 
 At about 75% context, when the account nears its weekly limit, or before `/clear`: run `/handoff`.
+When the seat is being closed, check out after the handoff: `uv run python ~/.claude/scripts/board.py checkout`.

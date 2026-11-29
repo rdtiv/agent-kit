@@ -330,6 +330,39 @@ got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"t1"}'); [ "$got" = "
 mkdir -p "$SCRATCH/proj/.claude"; printf '{"agent":"ops"}\n' > "$SCRATCH/proj/.claude/settings.json"
 got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"none","cwd":"'"$SCRATCH/proj"'"}'); [ "$got" = "ops" ] && ok "with no transcript row, the repo's settings name the role" || bad "settings role not read: $got"
 
+section "board check-in"
+BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" 2>&1)
+printf '%s' "$BO" | grep -q 'checkin' && ok "board.py prints its usage" || bad "board.py usage missing: $BO"
+BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "board.py never fails a seat's start (exit 0)" || bad "board.py exited $rc"
+printf '%s' "$BO" | grep -q 'channels create .*/status' && printf '%s' "$BO" | grep -q 'post .*checked in.*--as proj-cos' \
+  && ok "check-in makes the channel, then posts as the seat" || bad "check-in dry run: $BO"
+for f in "$DIR"/charters/*.md; do
+  [ "$(basename "$f")" = catalogue.md ] && continue
+  grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
+done
+
+section "board reminder hook"
+BR="$DIR/hooks/board-reminder.mjs"
+BRH="$SCRATCH/brhome"; mkdir -p "$BRH/.claude/charters"; : > "$BRH/.claude/charters/dev.md"
+TW="$SCRATCH/t-work.jsonl"; TP="$SCRATCH/t-posted.jsonl"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' > "$TW"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py status done x"}}]}}' > "$TP"
+br() { printf '%s' "$1" | HOME="$BRH" node "$BR"; }
+out=$(br '{"session_id":"s1","agent_type":"dev","transcript_path":"'"$TW"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "a seat that did real work without posting is reminded" || bad "no reminder after real work: $out"
+out=$(br '{"session_id":"s1","agent_type":"dev","transcript_path":"'"$TW"'"}')
+[ -z "$out" ] && ok "the reminder comes at most once an hour" || bad "reminded twice within the hour"
+out=$(br '{"session_id":"s2","agent_type":"dev","transcript_path":"'"$TP"'"}')
+[ -z "$out" ] && ok "a seat that posted after its work is not reminded" || bad "reminded after posting: $out"
+out=$(br '{"session_id":"s3","agent_type":"dev","transcript_path":"'"$TW"'","stop_hook_active":true}')
+[ -z "$out" ] && ok "no reminder on a stop caused by a stop hook" || bad "reminder loop risk: $out"
+out=$(br '{"session_id":"s4","transcript_path":"'"$TW"'"}')
+[ -z "$out" ] && ok "a session that is not a seat is never reminded" || bad "a plain session was reminded: $out"
+out=$(printf 'not json' | HOME="$BRH" node "$BR"); rc=$?
+[ $rc -eq 0 ] && [ -z "$out" ] && ok "the reminder fails open" || bad "board-reminder on bad input: rc=$rc"
+
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
   n=$(basename "$f" .md)
