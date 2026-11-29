@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-infra regression suite.
+# agent-kit regression suite.
 #
 # Run directly (`./verify.sh`) or via ./install.sh, which calls it after copying.
 # Everything runs against scratch copies — this suite never writes to $HOME, to
@@ -71,101 +71,8 @@ gg "allow destructive-in-a-string"   allow "$R" 'echo "git reset --hard"'
 gg "allow non-git"                   allow "$R" 'rm -rf build'
 
 # ---------------------------------------------------------------------------
-AG="$DIR/hooks/agent-model-guard.mjs"
-FIX="$SCRATCH/agentfix"
-mkdir -p "$FIX/.claude/agents"
-cp "$DIR"/agents/*.md "$FIX/.claude/agents/" 2>/dev/null
-
-mkfix() { printf -- "---\nname: %s\n%s\n---\nbody\n" "$1" "$2" > "$FIX/.claude/agents/$1.md"; }
-mkfix no-effort       "description: x
-model: sonnet"
-mkfix no-model        "description: x
-effort: medium"
-mkfix frontier-pinned "description: x
-model: fable
-effort: high"
-mkfix bad-effort      "description: x
-model: opus
-effort: extreme"
-mkfix inherit-model   "description: x
-model: inherit
-effort: medium"
-printf 'no frontmatter at all\n' > "$FIX/.claude/agents/no-frontmatter.md"
-
-ag() { # $1=label $2=expect $3=type $4=model
-  local json out
-  json=$(node -e '
-    const [type,model,fix]=process.argv.slice(1);
-    const ti={prompt:"x"};
-    if(type) ti.subagent_type=type;
-    if(model) ti.model=model;
-    process.stdout.write(JSON.stringify({tool_name:"Agent",cwd:fix,tool_input:ti}));
-  ' "$3" "$4" "$FIX")
-  out=$(printf '%s' "$json" | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG"); rc=$?
-  if [ $rc -ne 0 ]; then bad "$1 (node exit $rc)"; return; fi
-  case "$2:$out" in
-    deny:*'"deny"'*) ok "$1" ;;
-    allow:)          ok "$1" ;;
-    *)               bad "$1 — expected $2, got: ${out:-<silent>}" ;;
-  esac
-}
-
-section "agent-model-guard"
-ag "deny  inherit (no type, no model)"  deny  ''    ''
-ag "deny  model fable"                  deny  ''    'fable'
-ag "deny  model mythos"                 deny  ''    'mythos'
-ag "deny  model claude-fable-5"         deny  ''    'claude-fable-5'
-ag "deny  model claude-mythos-5"        deny  ''    'claude-mythos-5'
-ag "deny  model inherit"                deny  ''    'inherit'
-# The two that prove the guard fails CLOSED rather than by enumeration:
-ag "deny  unknown alias (gpt-5)"        deny  ''    'gpt-5'
-ag "deny  unknown future alias"         deny  ''    'some-future-frontier'
-ag "deny  fork + explicit sonnet"       deny  'fork' 'sonnet'
-ag "deny  fork alone"                   deny  'fork' ''
-# Definition validation — the reason the hook reads the file at all:
-ag "deny  definition missing effort:"   deny  'no-effort'       ''
-ag "deny  definition missing model:"    deny  'no-model'        ''
-ag "deny  definition pins frontier"     deny  'frontier-pinned' ''
-ag "deny  definition invalid effort"    deny  'bad-effort'      ''
-ag "deny  definition model: inherit"    deny  'inherit-model'   ''
-ag "deny  definition has no frontmatter" deny 'no-frontmatter'  ''
-for a in scout finder implementor architect verifier documentarian; do
-  ag "allow house type $a" allow "$a" ''
-done
-ag "allow model sonnet"                 allow ''    'sonnet'
-ag "allow model opus"                   allow ''    'opus'
-ag "allow model haiku"                  allow ''    'haiku'
-ag "allow version-pinned claude-opus-5" allow ''    'claude-opus-5'
-ag "allow builtin + explicit model"     allow 'general-purpose' 'sonnet'
-ag "deny  builtin without model"        deny  'general-purpose' ''
-
-out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG")
-[ -z "$out" ] && ok "non-Agent tool ignored" || bad "non-Agent tool: $out"
-out=$(printf '%s' 'not json' | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG")
-[ -z "$out" ] && ok "unparseable input fails open" || bad "unparseable: $out"
 
 # ---------------------------------------------------------------------------
-section "doctrine covers task tracking"
-# The system was silent on the task list while mandating "externalize state to a
-# tracker" — which reads as a substitute, so missions satisfied the instruction
-# via an issue and never opened the task list. These assertions exist so that
-# silence cannot quietly return.
-#
-# orchestrate.md and session-protocol.sh are gone (folded into mission.md), and
-# delegation-rule.md deliberately no longer mentions the task list — it moved to
-# /mission, which loads on demand. commands/mission.md is the sole surviving home
-# for both assertions.
-for f in commands/mission.md; do
-  if grep -qi 'task list' "$DIR/$f"; then ok "$f mentions the task list"
-  else bad "$f no longer mentions the task list"; fi
-done
-if grep -qi 'not.*substitute\|does not substitute\|separate obligation\|different artifact' \
-     "$DIR/commands/mission.md"; then
-  ok "doctrine distinguishes task list from externalized state"
-else
-  bad "doctrine no longer says the task list and externalized state are distinct"
-fi
-
 section "deletion is complete (orchestrate.md, session-protocol.sh)"
 # commands/orchestrate.md and hooks/session-protocol.sh were deleted upstream;
 # their contract folded into commands/mission.md.
@@ -270,17 +177,17 @@ else
     # rename that broke the copy.
     break   # one representative file is enough; the copy is per-directory
   done
-  # Every scripts/ path mission.md tells you to run must actually ship. Scoped to
+  # Every scripts/ path the charters, commands or rule tell you to run must ship. Scoped to
   # `scripts/<name>` references — a passing mention of another file (verify.sh,
   # say) is prose, not an invocation of something that has to travel.
-  refs=$(grep -oE 'scripts/[A-Za-z0-9_.-]+\.sh' "$DIR/commands/mission.md" | sort -u)
+  refs=$(cat "$DIR"/charters/*.md "$DIR"/commands/*.md "$DIR/settings/coordination-rule.md" | grep -oE 'scripts/[A-Za-z0-9_.-]+\.(sh|py)' | sort -u)
   if [ -z "$refs" ]; then
-    bad "mission.md no longer references any scripts/ path — the gate is undocumented"
+    bad "nothing references a scripts/ path — the worktree check is undocumented"
   else
     while IFS= read -r ref; do
       [ -f "$DIR/$ref" ] \
-        && ok "mission.md references $ref, which ships" \
-        || bad "mission.md references $ref but it does not exist"
+        && ok "the kit references $ref, which ships" \
+        || bad "the kit references $ref but it does not exist"
     done <<< "$refs"
   fi
   # And the downstream .gitignore advice has to cover it, or the synced copy is
@@ -326,9 +233,9 @@ catch(e){ console.error(e.message); process.exit(1) }
   for f in "$DIR"/workflows/*.js; do
     [ -f "$f" ] || continue
     n=$(basename "$f")
-    head -n 1 "$f" | grep -q "^// claude-infra-owned" \
-      && ok "$n carries the claude-infra-owned marker on line 1" \
-      || bad "$n missing the claude-infra-owned marker on line 1 — sync/install would never update it"
+    head -n 1 "$f" | grep -q "^// agent-kit-owned" \
+      && ok "$n carries the agent-kit-owned marker on line 1" \
+      || bad "$n missing the agent-kit-owned marker on line 1 — sync/install would never update it"
   done
 
   # Regression guard: naming this workflow "code-review" would shadow the
@@ -371,7 +278,7 @@ else
   # also closes a pre-existing gap: scripts/ retirement already runs in
   # sync-repo.sh (retire_from "scripts") but this cross-check never covered it.
   gone=$(git -C "$DIR" diff --name-only --diff-filter=D origin/main...HEAD 2>/dev/null \
-         | grep -E '^(hooks|commands|scripts|workflows)/' || true)
+         | grep -E '^(hooks|commands|scripts|workflows|agents)/' || true)
   miss=0
   # read, not `for p in $gone` — an unquoted expansion word-splits and glob-expands
   # any deleted path containing a space or a metacharacter.
@@ -389,26 +296,21 @@ else
   [ "$stale" -eq 0 ] && ok "no stale manifest entries"
 fi
 
-section "tier-conditional delegation (mission.md)"
-if grep -q 'Delegation, on Opus' "$DIR/commands/mission.md" \
-   && grep -q 'Delegation, on Fable' "$DIR/commands/mission.md"; then
-  ok "commands/mission.md has both an Opus and a Fable delegation block"
-  opus_block=$(sed -n '/Delegation, on Opus/,/Delegation, on Fable/p' "$DIR/commands/mission.md")
-  fable_block=$(sed -n '/Delegation, on Fable/,/^4\./p' "$DIR/commands/mission.md")
-  # Flatten to single lines first — the prose wraps mid-phrase (e.g. "spawn\n
-  # counts low"), which a line-oriented grep against the raw block would miss.
-  opus_flat=$(printf '%s' "$opus_block" | tr '\n' ' ')
-  fable_flat=$(printf '%s' "$fable_block" | tr '\n' ' ')
-  if [ "$opus_block" != "$fable_block" ] \
-     && printf '%s' "$opus_flat" | grep -qiE 'spawn[[:space:]]+count' \
-     && ! printf '%s' "$fable_flat" | grep -qiE 'spawn[[:space:]]+count'; then
-    ok "Opus and Fable delegation blocks differ on spawn counts"
-  else
-    bad "Opus and Fable delegation blocks no longer differ on spawn counts"
-  fi
-else
-  bad "commands/mission.md missing an Opus and/or Fable delegation block"
-fi
+section "after-compaction hook"
+AC="$DIR/hooks/after-compaction.mjs"
+ACH="$SCRATCH/achome"; mkdir -p "$ACH/.claude/scripts" "$ACH/.claude/charters"; : > "$ACH/.claude/scripts/seat.py"; : > "$ACH/.claude/charters/cos.md"
+out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$ACH" node "$AC"); rc=$?
+[ $rc -eq 0 ] && printf '%s' "$out" | grep -q 'charters/cos.md' && ok "names the seat's own charter" || bad "after-compaction did not name charters/cos.md: $out"
+out=$(printf '%s' '{"source":"compact","agent_type":"scout"}' | HOME="$ACH" node "$AC")
+printf '%s' "$out" | grep -q 'charters/scout.md' && bad "after-compaction named a charter that does not exist" || ok "a role without a charter gets the general line"
+out=$(printf '%s' '{"source":"compact"}' | HOME="$ACH" node "$AC")
+printf '%s' "$out" | grep -q 'seat.py' && ok "without a role, still points at the handoff" || bad "after-compaction without a role: $out"
+out=$(printf '%s' '{"source":"compact","agent_type":"../../etc"}' | HOME="$ACH" node "$AC")
+printf '%s' "$out" | grep -q 'etc' && bad "after-compaction echoed an unsafe role" || ok "an unsafe role name is not echoed"
+out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$SCRATCH/nokit" node "$AC")
+[ -z "$out" ] && ok "silent where the kit is not installed" || bad "after-compaction spoke without an install: $out"
+out=$(printf '%s' 'not json' | HOME="$ACH" node "$AC"); rc=$?
+[ $rc -eq 0 ] && [ -z "$out" ] && ok "unparseable input fails open" || bad "after-compaction on bad input: rc=$rc $out"
 
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
@@ -426,15 +328,18 @@ section "doctrine propagation (scratch repo + scratch HOME)"
 REPO="$SCRATCH/repo"; mkdir -p "$REPO"
 cp -R "$DIR"/. "$REPO"/ 2>/dev/null
 rm -rf "$REPO/.git" "$REPO/.claude"
-RULE_SRC="$REPO/settings/delegation-rule.md"
+RULE_SRC="$REPO/settings/coordination-rule.md"
 
 H1="$SCRATCH/home1"; mkdir -p "$H1"
-if CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
+if AGENT_KIT_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
 else bad "fresh install failed: $(tail -3 "$SCRATCH/i1.log")"; fi
 [ -d "$H1/.claude/rules" ] && ok "rules/ created" || bad "rules/ not created"
-diff -q "$RULE_SRC" "$H1/.claude/rules/claude-infra-delegation.md" >/dev/null 2>&1 \
+diff -q "$RULE_SRC" "$H1/.claude/rules/agent-kit-coordination.md" >/dev/null 2>&1 \
   && ok "doctrine matches source" || bad "doctrine differs from source"
 [ -f "$H1/.claude/CLAUDE.md" ] && bad "installer created a CLAUDE.md" || ok "CLAUDE.md untouched (absent)"
+diff -q "$REPO/settings/preferences.md" "$H1/.claude/rules/agent-kit-preferences.md" >/dev/null 2>&1 \
+  && ok "preferences match source" || bad "preferences differ from source"
+[ -e "$H1/.claude/rules/preferences.md" ] && bad "installer wrote a generic rules/preferences.md" || ok "no generic preferences.md written"
 
 H2="$SCRATCH/home2"; mkdir -p "$H2/.claude"
 cat > "$H2/.claude/CLAUDE.md" <<'LEGACY'
@@ -449,26 +354,26 @@ cat > "$H2/.claude/CLAUDE.md" <<'LEGACY'
 - Use ruff for linting and formatting
 LEGACY
 before=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
 after=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after" ] && ok "legacy CLAUDE.md byte-identical" || bad "legacy CLAUDE.md was modified"
 grep -q "Always use uv" "$H2/.claude/CLAUDE.md" && ok "operator preferences survived" || bad "operator preferences lost"
 grep -qi "legacy" "$SCRATCH/i2.log" && ok "legacy warning fired" || bad "legacy warning missing"
 
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
 after2=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after2" ] && ok "second run still byte-identical" || bad "second run modified CLAUDE.md"
 
 # The regression the rules-file move exists to fix.
 printf '\n- SENTINEL BULLET\n' >> "$RULE_SRC"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
-grep -q "SENTINEL BULLET" "$H2/.claude/rules/claude-infra-delegation.md" \
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
+grep -q "SENTINEL BULLET" "$H2/.claude/rules/agent-kit-coordination.md" \
   && ok "an edited rule file reaches an installed machine" \
   || bad "edit did NOT propagate — the bug this replaced"
 
 H3="$SCRATCH/home3"; mkdir -p "$H3/.claude"
 printf '# Global Preferences\n\n- Always use uv\n' > "$H3/.claude/CLAUDE.md"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
 grep -qi "legacy" "$SCRATCH/i5.log" && bad "spurious legacy warning" || ok "no spurious legacy warning"
 
 # ---------------------------------------------------------------------------
@@ -505,10 +410,10 @@ JSON
 node "$DIR/settings/merge-hook.mjs" --target "$MHSET" --prefix '$HOME' > "$SCRATCH/mh1.log" 2>&1
 grep -q 'session-protocol' "$MHSET" && bad "session-protocol entry survived merge-hook remove()" \
   || ok "session-protocol entry removed by merge-hook"
-grep -q '"SessionStart"' "$MHSET" && bad "empty SessionStart key left behind" \
-  || ok "empty SessionStart key removed"
-grep -q 'agent-model-guard' "$MHSET" && ok "agent-model-guard present after remove()" \
-  || bad "agent-model-guard missing after remove()"
+grep -q 'after-compaction' "$MHSET" && ok "after-compaction added under SessionStart" \
+  || bad "after-compaction missing after merge-hook"
+grep -q 'agent-model-guard' "$MHSET" && bad "retired agent-model-guard survived merge-hook" \
+  || ok "retired agent-model-guard removed by merge-hook"
 grep -q 'git-destruction-guard' "$MHSET" && ok "git-destruction-guard present after remove()" \
   || bad "git-destruction-guard missing after remove()"
 grep -q 'echo unrelated' "$MHSET" && ok "unrelated UserPromptSubmit entry survived remove()" \
@@ -522,7 +427,8 @@ grep -qi 'removed' "$SCRATCH/mh2.log" && bad "second merge-hook run reported fur
 # ---------------------------------------------------------------------------
 section "install.sh migrates the old layout (scratch HOME)"
 H4="$SCRATCH/home4"; mkdir -p "$H4/.claude/hooks"
-cp "$DIR/hooks/agent-model-guard.mjs" "$H4/.claude/hooks/" 2>/dev/null
+printf '// retired\n' > "$H4/.claude/hooks/agent-model-guard.mjs"
+mkdir -p "$H4/.claude/rules"; printf -- '- old rule\n' > "$H4/.claude/rules/claude-infra-delegation.md"
 printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$H4/.claude/hooks/session-protocol.sh"
 cat > "$H4/.claude/settings.json" <<'JSON'
 {
@@ -533,9 +439,13 @@ cat > "$H4/.claude/settings.json" <<'JSON'
   }
 }
 JSON
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
 [ -f "$H4/.claude/hooks/session-protocol.sh" ] && bad "install.sh left session-protocol.sh in place" \
   || ok "install.sh removed retired session-protocol.sh"
+[ -f "$H4/.claude/hooks/agent-model-guard.mjs" ] && bad "install.sh left the retired agent-model-guard.mjs in place" \
+  || ok "install.sh removed the retired agent-model-guard.mjs"
+[ -f "$H4/.claude/rules/claude-infra-delegation.md" ] && bad "install.sh left the old rule loaded beside the new one" \
+  || ok "install.sh removed the old claude-infra-delegation.md rule"
 grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json still references session-protocol after install.sh" \
   || ok "install.sh stripped session-protocol from settings.json"
 
@@ -545,7 +455,7 @@ grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json sti
 # regression in one path would hide behind the other passing.
 section "install.sh does not clobber an operator's own workflow (scratch HOME)"
 H5="$SCRATCH/home5"; mkdir -p "$H5"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
 [ -f "$H5/.claude/workflows/code-review-pinned.js" ] \
   && ok "install.sh delivered workflows/code-review-pinned.js to ~/.claude" \
   || bad "install.sh did not deliver the workflow to ~/.claude"
@@ -553,30 +463,37 @@ CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log"
 printf '// hand-written by the operator, not ours\nexports.meta={name:"mine"}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/home5-seed.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
 cmp -s "$SCRATCH/home5-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh left an unmarked same-named workflow untouched" \
   || bad "install.sh overwrote an operator-owned workflow merely because the name collided"
-grep -q 'not claude-infra-owned' "$SCRATCH/i8.log" \
+grep -q 'not agent-kit-owned' "$SCRATCH/i8.log" \
   && ok "install.sh warns about the unmarked collision" \
   || bad "install.sh overwrote or skipped silently — no collision warning"
+# A workflow installed before the rename carries the old marker; it is still ours.
+printf '// claude-infra-owned — installed by claude-infra\nexports.meta={name:"old"}\n' \
+  > "$H5/.claude/workflows/code-review-pinned.js"
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8b.log" 2>&1
+cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
+  && ok "install.sh updates a workflow carrying the pre-rename marker" \
+  || bad "install.sh left a pre-rename workflow stale"
 # The marker test is ANCHORED, not a substring search. A downstream first line that
 # merely mentions the marker — including one that explicitly disclaims it — must not
 # claim ownership, or the negation would authorise the overwrite it is warning about.
-printf '// forked from a claude-infra-owned base, do not sync\nmodule.exports=()=>{}\n' \
+printf '// forked from a agent-kit-owned base, do not sync\nmodule.exports=()=>{}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/negation-seed.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
 cmp -s "$SCRATCH/negation-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "a first line that merely mentions the marker does not claim ownership" \
   || bad "substring match on the marker — a file disclaiming ownership was overwritten"
 # The other direction: a marked file must still be refreshed, or ours freezes.
 cp "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js"
 printf '\n// stale tail\n' >> "$H5/.claude/workflows/code-review-pinned.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
 cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh refreshed a stale marked workflow" \
-  || bad "install.sh left a marked (claude-infra-owned) workflow stale"
+  || bad "install.sh left a marked (agent-kit-owned) workflow stale"
 
 # ---------------------------------------------------------------------------
 # Ownership must govern DELETION, not only writing. This was a real data-loss bug:
@@ -597,13 +514,13 @@ else
   H6="$SCRATCH/home6"; mkdir -p "$H6/.claude/workflows"
   printf '// operator-owned, no marker\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
   cp "$H6/.claude/workflows/code-review-pinned.js" "$SCRATCH/ret-seed.js"
-  CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
+  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
   cmp -s "$SCRATCH/ret-seed.js" "$H6/.claude/workflows/code-review-pinned.js" \
     && ok "install.sh did not retire an unmarked operator-owned workflow" \
     || bad "install.sh DELETED an unmarked operator-owned workflow named in the manifest"
   # and a marked one at the same path must still be retired
-  printf '// claude-infra-owned — installed by claude-infra\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
-  CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
+  printf '// agent-kit-owned — installed by agent-kit\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
+  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
   [ -f "$H6/.claude/workflows/code-review-pinned.js" ] \
     && bad "install.sh failed to retire a MARKED workflow listed in the manifest" \
     || ok "install.sh retired a marked workflow listed in the manifest"
@@ -631,8 +548,12 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     > "$DOWN/.claude/settings.json"
   # Retirement candidates: named in settings/retired.md.
   printf '# orchestrate (retired)\n' > "$DOWN/.claude/commands/orchestrate.md"
+  # A repo's own architect subagent from before v2, and a retired helper.
+  printf -- '---\nname: architect\ndescription: x\nmodel: opus\neffort: xhigh\n---\nYou write work-package specs.\n' > "$DOWN/.claude/agents/architect.md"
+  cp "$DOWN/.claude/agents/architect.md" "$SCRATCH/architect-seed.md"
+  printf -- '---\nname: documentarian\ndescription: x\nmodel: opus\neffort: high\n---\nYou write docs.\n' > "$DOWN/.claude/agents/documentarian.md"
   printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$DOWN/.claude/hooks/session-protocol.sh"
-  # Repo-OWNED artifacts claude-infra knows nothing about. These must SURVIVE.
+  # Repo-OWNED artifacts agent-kit knows nothing about. These must SURVIVE.
   # An earlier revision retired anything without an upstream counterpart, which
   # deleted exactly these — unrecoverable where .claude/ is gitignored.
   printf '#!/usr/bin/env bash\necho repo-owned\n' > "$DOWN/.claude/hooks/vercel-env-pull.sh"
@@ -677,6 +598,12 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || ok "sync-repo retired commands/orchestrate.md"
   [ -f "$DOWN/.claude/hooks/session-protocol.sh" ] && bad "hooks/session-protocol.sh not retired by sync-repo" \
     || ok "sync-repo retired hooks/session-protocol.sh"
+  [ -f "$DOWN/.claude/agents/documentarian.md" ] && grep -q 'documentarian.md: retired upstream' "$SCRATCH/sync.log" \
+    && ok "a retired agent downstream is reported, and left as the repo's own" \
+    || bad "sync-repo deleted or ignored a retired downstream agent"
+  cmp -s "$SCRATCH/architect-seed.md" "$DOWN/.claude/agents/architect.md" \
+    && ok "a repo's own architect agent is not patched from the architect seat role" \
+    || bad "sync-repo patched a downstream architect.md from the seat role"
 
   # The other half, and the more expensive one to get wrong.
   [ -f "$DOWN/.claude/hooks/vercel-env-pull.sh" ] \
@@ -701,20 +628,20 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # Match the refusal text, not just the filename — the filename also appears on a
   # routine "created"/"updated" line, so grepping for it alone would pass even if
   # the guard never fired and the file had simply been overwritten.
-  grep -q 'NOT claude-infra-owned' "$SCRATCH/sync.log" \
-    && ok "sync warns that the colliding workflow is not claude-infra-owned" \
+  grep -q 'NOT agent-kit-owned' "$SCRATCH/sync.log" \
+    && ok "sync warns that the colliding workflow is not agent-kit-owned" \
     || bad "sync did not warn about the unmarked code-review-pinned.js collision"
 
-  # The other direction: a MARKED file (claude-infra-owned) must still be
+  # The other direction: a MARKED file (agent-kit-owned) must still be
   # updated. A guard that never writes is as broken as one that always writes.
-  printf '// claude-infra-owned — installed by claude-infra\nexports.meta = { name: "stale-marked-version" };\n' \
+  printf '// agent-kit-owned — installed by agent-kit\nexports.meta = { name: "stale-marked-version" };\n' \
     > "$DOWN/.claude/workflows/code-review-pinned.js"
   bash "$DIR/sync-repo.sh" "$DOWN" > "$SCRATCH/sync2.log" 2>&1
   cmp -s "$DIR/workflows/code-review-pinned.js" "$DOWN/.claude/workflows/code-review-pinned.js" \
-    && ok "marked code-review-pinned.js WAS overwritten with the claude-infra version" \
-    || bad "sync-repo left a marked (claude-infra-owned) workflow file stale"
+    && ok "marked code-review-pinned.js WAS overwritten with the agent-kit version" \
+    || bad "sync-repo left a marked (agent-kit-owned) workflow file stale"
   # The sync must have run to completion, not died partway on the subdir.
-  [ -f "$DOWN/.claude/.claude-infra-version" ] \
+  [ -f "$DOWN/.claude/.agent-kit-version" ] \
     && ok "sync ran to completion (provenance stamp written)" \
     || bad "sync aborted before the provenance stamp — later steps never ran"
   grep -q 'session-protocol' "$DOWN/.claude/settings.json" && bad "downstream settings.json still references session-protocol" \
@@ -723,10 +650,12 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || bad "unrelated hook lost during sync retirement"
 
   bodies_after=$(sed -n '/^---$/,/^---$/!p' /dev/null 2>/dev/null; \
-    for f in "$DOWN"/.claude/agents/*.md; do awk 'f{print} /^---$/{c++} c==2 && !f{f=1}' "$f"; done | shasum | cut -d' ' -f1)
-  # Compare bodies only (frontmatter is expected to change).
+    for f in "$DOWN"/.claude/agents/*.md; do n=$(basename "$f"); { [ "$n" = architect.md ] || [ "$n" = documentarian.md ]; } && continue
+      awk 'f{print} /^---$/{c++} c==2 && !f{f=1}' "$f"; done | shasum | cut -d' ' -f1)
+  # Compare bodies only (frontmatter is expected to change). architect.md is the repo's
+  # own subagent in this fixture, checked separately above.
   bodies_src=$(for f in "$DIR"/agents/*.md; do
-      n=$(basename "$f"); sed 's/^You are/House-customized. You are/' "$f" \
+      n=$(basename "$f"); [ "$n" = architect.md ] && continue; sed 's/^You are/House-customized. You are/' "$f" \
         | awk 'f{print} /^---$/{c++} c==2 && !f{f=1}'; done | shasum | cut -d' ' -f1)
   [ "$bodies_after" = "$bodies_src" ] && ok "agent bodies byte-identical after sync" \
     || bad "agent bodies were modified by sync"
@@ -743,21 +672,21 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     && ok "downstream settings.json parses" || bad "downstream settings.json broken"
   grep -q 'vercel-env-pull' "$DOWN/.claude/settings.json" \
     && ok "pre-existing UserPromptSubmit hook preserved" || bad "pre-existing hook clobbered"
-  [ -f "$DOWN/.claude/.claude-infra-version" ] && ok "provenance stamp written" \
+  [ -f "$DOWN/.claude/.agent-kit-version" ] && ok "provenance stamp written" \
     || bad "no provenance stamp"
 
   # The executables the doctrine tells a session to run must travel with it. A
-  # cloud session in a synced repo has no claude-infra checkout to fall back on.
+  # cloud session in a synced repo has no agent-kit checkout to fall back on.
   if [ -x "$DOWN/.claude/scripts/landed.sh" ]; then
     ok "sync-repo delivered scripts/landed.sh, executable"
   else
-    bad "scripts/landed.sh did not reach the downstream repo — mission.md would dangle"
+    bad "scripts/landed.sh did not reach the downstream repo — the worktree check would dangle"
   fi
 
   # A repo that tracks .claude/hooks/ gives every mission worktree its own copy.
   # --scan must count the repo once, and syncing INTO a worktree must be refused.
   mkdir -p "$DOWN/.claude/worktrees/wt-fake/.claude/hooks"
-  cp "$DIR/hooks/agent-model-guard.mjs" "$DOWN/.claude/worktrees/wt-fake/.claude/hooks/"
+  cp "$DIR/hooks/git-destruction-guard.mjs" "$DOWN/.claude/worktrees/wt-fake/.claude/hooks/"
   n=$(bash "$DIR/sync-repo.sh" --scan "$SCRATCH" 2>/dev/null | grep -c 'unstamped\|—' || true)
   hits=$(bash "$DIR/sync-repo.sh" --scan "$SCRATCH" 2>/dev/null | grep -c '/.claude/worktrees/' || true)
   [ "$hits" -eq 0 ] && ok "--scan ignores nested mission worktrees" \
@@ -780,7 +709,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # or it is written and never tracked.
   printf '.claude/*\n!.claude/agents/\n!.claude/hooks/\n!.claude/commands/\n' > "$DOWN/.gitignore"
   bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gi.log" 2>&1
-  grep -q 'claude-infra-version' "$SCRATCH/gi.log" \
+  grep -q 'agent-kit-version' "$SCRATCH/gi.log" \
     && ok ".gitignore check flags the missing provenance-stamp whitelist" \
     || bad ".gitignore check ignores the provenance stamp (it would go untracked)"
 else

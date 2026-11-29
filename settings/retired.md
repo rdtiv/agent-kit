@@ -18,8 +18,16 @@
   otherwise write — listing it would turn this manifest into the very "delete what
   I don't recognise" behaviour the paragraph above exists to prevent.
 
+  install.sh retires every entry at user scope. sync-repo.sh retires hooks/, commands/,
+  scripts/ and workflows/ entries downstream, and reports agents/ entries (a downstream
+  agent body is the repo's own); rules/ entries are user scope only.
+
   Format: one repo-relative path per line. Blank lines and <!-- --> comments ignored.
 -->
 
 hooks/session-protocol.sh
 commands/orchestrate.md
+agents/documentarian.md
+hooks/agent-model-guard.mjs
+rules/claude-infra-delegation.md
+commands/mission.md

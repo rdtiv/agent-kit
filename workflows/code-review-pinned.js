@@ -1,4 +1,4 @@
-// claude-infra-owned — installed by claude-infra; local edits are overwritten.
+// agent-kit-owned — installed by agent-kit; local edits are overwritten.
 export const meta = {
   name: "code-review-pinned",
   description: "Pinned-fleet code review: scout scope, sonnet finders per angle, opus verifiers per location, an optional empirical reproduction gate, then a ranked, capped report. Every subagent runs a pinned agent type — no model or effort is ever inherited from the session.",

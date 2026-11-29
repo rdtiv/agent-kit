@@ -6,17 +6,20 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Marker claiming a workflow file as installer-owned. See the workflows/ block below.
-WF_MARKER="^// claude-infra-owned"
+WF_MARKER="^// (agent-kit|claude-infra)-owned"   # the old name still counts, so files installed before the rename are updated
 
 mkdir -p "$HOME/.claude/agents" "$HOME/.claude/hooks" "$HOME/.claude/commands" \
-         "$HOME/.claude/rules" "$HOME/.claude/scripts" "$HOME/.claude/workflows"
+         "$HOME/.claude/rules" "$HOME/.claude/scripts" "$HOME/.claude/workflows" \
+         "$HOME/.claude/charters" "$HOME/.claude/packs"
 cp "$DIR"/agents/*.md "$HOME/.claude/agents/"
+cp "$DIR"/charters/*.md "$HOME/.claude/charters/"
+cp "$DIR"/packs/*.md "$HOME/.claude/packs/"
 cp "$DIR"/hooks/* "$HOME/.claude/hooks/"
 cp "$DIR"/commands/*.md "$HOME/.claude/commands/"
 # scripts/ holds executables the doctrine tells you to RUN (as opposed to hooks,
 # which the harness runs for you). They have to land wherever the doctrine that
-# references them lands, or /mission points at a file that isn't there.
-cp "$DIR"/scripts/* "$HOME/.claude/scripts/"
+# references them lands, or a charter points at a file that isn't there.
+find "$DIR/scripts" -maxdepth 1 -type f -exec cp {} "$HOME/.claude/scripts/" \;
 chmod +x "$HOME"/.claude/scripts/* 2>/dev/null || true
 
 # workflows/ holds dynamic-workflow scripts the harness DISCOVERS by name and runs
@@ -31,9 +34,9 @@ for f in "$DIR"/workflows/*.js; do
   [ -f "$f" ] || continue
   name="$(basename "$f")"
   dest="$HOME/.claude/workflows/$name"
-  if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -q "$WF_MARKER"; then
-    echo "  ! $name already exists in ~/.claude/workflows and is not claude-infra-owned"
-    echo "    — left untouched. Delete it to accept the claude-infra version."
+  if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -Eq "$WF_MARKER"; then
+    echo "  ! $name already exists in ~/.claude/workflows and is not agent-kit-owned"
+    echo "    — left untouched. Delete it to accept the agent-kit version."
     continue
   fi
   cp "$f" "$dest"
@@ -60,8 +63,8 @@ while IFS= read -r rel; do
   if [ -f "$target" ]; then
     case "$rel" in
       workflows/*)
-        if ! head -n 1 "$target" | grep -q "$WF_MARKER"; then
-          echo "  ! .claude/$rel is listed for retirement but is not claude-infra-owned"
+        if ! head -n 1 "$target" | grep -Eq "$WF_MARKER"; then
+          echo "  ! .claude/$rel is listed for retirement but is not agent-kit-owned"
           echo "    — left untouched. Delete it yourself if you no longer want it."
           continue
         fi
@@ -82,8 +85,10 @@ node "$DIR/settings/merge-hook.mjs"
 # present?" guard, which made every update after the first a silent no-op — the
 # doctrine on an installed machine could never change again. That is the bug
 # this replaces; do not reintroduce a conditional here.
-cp -f "$DIR/settings/delegation-rule.md" "$HOME/.claude/rules/claude-infra-delegation.md"
-echo "doctrine written to ~/.claude/rules/claude-infra-delegation.md"
+cp -f "$DIR/settings/coordination-rule.md" "$HOME/.claude/rules/agent-kit-coordination.md"
+echo "rule written to ~/.claude/rules/agent-kit-coordination.md"
+cp -f "$DIR/settings/preferences.md" "$HOME/.claude/rules/agent-kit-preferences.md"
+echo "preferences written to ~/.claude/rules/agent-kit-preferences.md"
 
 # Legacy installs: warn, never migrate. The old section has no reliable end
 # boundary — on a real machine it is followed by the operator's own preferences
@@ -93,7 +98,7 @@ if grep -q "^## Delegation & session modes" "$HOME/.claude/CLAUDE.md" 2>/dev/nul
   cat <<'WARN'
 
   ! ~/.claude/CLAUDE.md still contains a legacy "## Delegation & session modes"
-    section. Doctrine now ships as ~/.claude/rules/claude-infra-delegation.md,
+    section. The rule now ships as ~/.claude/rules/agent-kit-coordination.md,
     so that section is a stale second copy and will be loaded alongside it.
     Delete it by hand — this installer will not touch your CLAUDE.md.
 
@@ -101,9 +106,10 @@ WARN
 fi
 
 # Post-install sanity: did the copy actually land, and is settings.json still valid?
-for f in "$HOME/.claude/hooks/agent-model-guard.mjs" \
-         "$HOME/.claude/hooks/git-destruction-guard.mjs" \
-         "$HOME/.claude/rules/claude-infra-delegation.md"; do
+for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
+         "$HOME/.claude/hooks/after-compaction.mjs" \
+         "$HOME/.claude/rules/agent-kit-coordination.md" \
+         "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('settings.json valid')"
@@ -111,12 +117,11 @@ node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settin
 # Behavior is verified by the suite, against the source tree. Skipped when the
 # suite is what invoked us — verify.sh runs install.sh against scratch HOMEs, and
 # without this guard that would recurse.
-if [ -z "${CLAUDE_INFRA_SKIP_VERIFY:-}" ]; then
+if [ -z "${AGENT_KIT_SKIP_VERIFY:-}" ]; then
   echo
   bash "$DIR/verify.sh"
 fi
 
 echo
 echo "Done. Restart Claude Code sessions to pick up the agent types and commands."
-echo "Note: the guard now requires every house agent to pin model AND effort, so"
-echo "hooks and agents must move together — always re-run this after a git pull."
+echo "Re-run this after every git pull: it also retires what upstream removed."

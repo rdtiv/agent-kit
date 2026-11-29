@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Has every file this branch touched actually landed on the base branch?
 #
-#   ./landed.sh [branch] [base]        # defaults: current branch, origin/main
+#   ./landed.sh [branch] [base]        # defaults: current branch, the remote's default branch
 #
 # Exit 0 = fully landed and safe to decommission. Exit 1 = something is unlanded.
 # Prints one line per file either way.
@@ -24,7 +24,7 @@
 set -uo pipefail
 
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
-BASE="${2:-origin/main}"
+BASE="${2:-$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}"
 
 git rev-parse --verify --quiet "$BRANCH" >/dev/null || { echo "no such branch: $BRANCH" >&2; exit 2; }
 git rev-parse --verify --quiet "$BASE"   >/dev/null || { echo "no such base: $BASE"    >&2; exit 2; }
