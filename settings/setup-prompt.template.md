@@ -11,19 +11,10 @@
 > `reproducer` agent below installs correctly but nothing invokes it: it exists
 > only to serve that workflow.
 
-**What it installs:** a two-tier delegation policy. The main session
-(Fable or Opus, chosen at session start via `/model`) designs, specs, and
-judges; subagents execute on pinned cheaper models at pinned effort and
-**never inherit either from the session**. Enforced three ways: named agent
-types with model AND effort pinned in frontmatter, a `PreToolUse` hook that
-reads the spawned agent's own definition file and denies inheriting,
-frontier-tier, unrecognized-tier, and fork spawns, and a `/mission`
-command that carries the execution contract.
+**What it installs:** helper agents that pin their own model and effort, the
+nine seat roles' agents and charters, and a `PreToolUse` hook that refuses
+working-tree-destroying git outside a worktree or scratch path.
 
-Origin: analysis of a five-day multi-agent sprint found roughly a third of
-subagent turns running on the frontier model by silent inheritance — the
-Agent tool's `model` param is optional and prose doctrine wasn't
-mechanically enforced.
 
 ---
 
@@ -98,12 +89,6 @@ agent bodies.
 <!-- include:agents/reproducer.md -->
 ```
 
-### `~/.claude/hooks/agent-model-guard.mjs`
-
-```javascript
-<!-- include:hooks/agent-model-guard.mjs -->
-```
-
 ### `~/.claude/hooks/git-destruction-guard.mjs`
 
 ```javascript
@@ -120,15 +105,6 @@ append to an existing `PreToolUse` array):
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Agent",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"$HOME/.claude/hooks/agent-model-guard.mjs\""
-          }
-        ]
-      },
-      {
         "matcher": "Bash",
         "hooks": [
           {
@@ -142,8 +118,7 @@ append to an existing `PreToolUse` array):
 }
 ```
 
-For a **repo-level** install, the commands use the project path instead:
-`node "${CLAUDE_PROJECT_DIR:-$PWD}/.claude/hooks/agent-model-guard.mjs"` and
+For a **repo-level** install, the command uses the project path instead:
 `node "${CLAUDE_PROJECT_DIR:-$PWD}/.claude/hooks/git-destruction-guard.mjs"`.
 
 ## Part 3 — doctrine (write to `~/.claude/rules/claude-infra-delegation.md`)
@@ -154,27 +129,10 @@ For a **repo-level** install, the commands use the project path instead:
 
 ## Part 4 — verification
 
-Run all four; expected results as noted:
+Run both; expected results as noted:
 
 ```sh
-node --check ~/.claude/hooks/agent-model-guard.mjs   # → no output (clean)
-
-# inherit-spawn → JSON with permissionDecision "deny"
-echo '{"tool_name":"Agent","tool_input":{"prompt":"x"}}' \
-  | node ~/.claude/hooks/agent-model-guard.mjs
-
-# fable spawn → deny; pinned type and explicit model → no output (allow)
-echo '{"tool_name":"Agent","tool_input":{"prompt":"x","model":"fable"}}' \
-  | node ~/.claude/hooks/agent-model-guard.mjs
-echo '{"tool_name":"Agent","tool_input":{"prompt":"x","subagent_type":"finder"}}' \
-  | node ~/.claude/hooks/agent-model-guard.mjs
-echo '{"tool_name":"Agent","tool_input":{"prompt":"x","model":"sonnet"}}' \
-  | node ~/.claude/hooks/agent-model-guard.mjs
-
-# fork spawn → deny even WITH an explicit model (the Agent tool ignores
-# model: for forks, so a fork always inherits the session model)
-echo '{"tool_name":"Agent","tool_input":{"prompt":"x","subagent_type":"fork","model":"sonnet"}}' \
-  | node ~/.claude/hooks/agent-model-guard.mjs
+node --check ~/.claude/hooks/git-destruction-guard.mjs   # → no output (clean)
 
 # settings still valid JSON
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('VALID')"
@@ -185,20 +143,8 @@ start) and confirm the new types appear when spawning agents.
 
 ## Notes & expected behavior
 
-- **Both layers may fire** in a repo that also has the repo-level hook — duplicate denies are harmless.
-- **Intentional friction:** built-in types (Explore, Plan, general-purpose)
-  and plugin agents will be denied until the orchestrator passes `model:`
-  explicitly — one corrective round-trip, by design.
-- **Forks are denied unconditionally:** the Agent tool ignores `model` for
-  `subagent_type: fork`, so a fork always runs on the session model. Passing
-  `model:` on a fork looks compliant but has no effect — hence the hard deny.
-- The hook **fails open** on unparseable input and only evaluates
-  `tool_name === "Agent"`; Workflow-internal `agent()` calls don't pass
-  through PreToolUse. Inside a workflow script, pin with `agentType:` —
-  **not** `model:`. Measured: `agentType: "finder"` resolves to sonnet at
-  `effort=medium` per its definition, while `model: "sonnet"` alone still
-  runs at the session's effort, so a bare `model:` pin leaks the axis no
-  hook can observe.
-- Session-start language: `/model fable` (you are in the loop clarifying unknowns)
-  or `/model opus` (decomposable, runs unattended), then `/mission <issue# | pr# |
-  description>` for anything warranting a branch and a PR.
+- If an older install left an `agent-model-guard` entry in `settings.json`, remove
+  it and delete `~/.claude/hooks/agent-model-guard.mjs`: that hook is retired.
+- Inside a workflow script, pin a helper with `agentType:`, not `model:`. The
+  definition then sets both the model and the effort.
+- Start a seat in its role with `claude --agent <role> -n <seat>`.

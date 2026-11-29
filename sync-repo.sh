@@ -49,7 +49,7 @@ if [ "${1:-}" = "--scan" ]; then
     else
       echo "  $repo  —  unstamped"
     fi
-  done < <(find "$SCAN_DIR" -type f -path '*/.claude/hooks/agent-model-guard.mjs' \
+  done < <(find "$SCAN_DIR" -type f -path '*/.claude/hooks/git-destruction-guard.mjs' \
              -not -path '*/node_modules/*' \
              -not -path '*/.claude/worktrees/*' \
              -print0)

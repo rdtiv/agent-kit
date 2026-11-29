@@ -103,8 +103,7 @@ WARN
 fi
 
 # Post-install sanity: did the copy actually land, and is settings.json still valid?
-for f in "$HOME/.claude/hooks/agent-model-guard.mjs" \
-         "$HOME/.claude/hooks/git-destruction-guard.mjs" \
+for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/rules/claude-infra-delegation.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done

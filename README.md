@@ -77,8 +77,10 @@ and neither is their cost.
 working tree will, given a shell, "fix" it. On a machine running several sessions at
 once, that tree may hold someone else's uncommitted work.
 
-The fix for all three is the same shape: decide once, encode it in a file, and let a
-hook enforce it. Prose in a prompt is a suggestion; a `PreToolUse` hook is not.
+The first two are handled by helper definitions that pin their own model and effort:
+use a helper and the tier is decided once, in a file. Forks and built-in types are
+allowed, and spend is watched by the budget rather than refused by a hook. The third
+is a hook, because prose in a prompt is a suggestion and a `PreToolUse` hook is not.
 
 **On cost, honestly.** Read the table above and the spread is about 1.7× from Opus to
 Sonnet, 3.3× from Fable — real, but not the order of magnitude people assume. The more
@@ -111,9 +113,8 @@ follows it.
 | `reproducer` | sonnet | high | Make a confirmed finding actually happen, in a sandbox |
 | `verifier` | opus | high | Adversarially judge one finding against the code |
 
-**Two guardrails.** One refuses to spawn a subagent whose definition doesn't pin both
-axes, or that names an unapproved model. The other refuses working-tree-destroying git
-outside a worktree or scratch path.
+**One guardrail.** A hook refuses working-tree-destroying git outside a worktree or
+scratch path.
 
 **Two commands.** `/mission` provisions a worktree, runs the work through recon → spec
 → implement → review → PR, and decommissions cleanly. `/review-pinned` runs that review
@@ -267,18 +268,6 @@ which is exactly why they're never both in context.
 
 ## Behaviors that look like bugs
 
-- **An agent missing `model:` or `effort:` is denied.** That's the enforcement working.
-  Effort isn't a parameter the harness exposes, so a hook can never see the effort a
-  spawn *runs at* — but it can refuse to spawn one that never *declared* one. Add both
-  pins to the frontmatter.
-- **Unknown model names are denied**, not just known-bad ones. Approval is an allowlist
-  (`sonnet`, `opus`, `haiku`, or a version-pinned ID of one). A denylist would silently
-  permit the next model alias nobody had written a rule for.
-- **Built-in agent types** (Explore, Plan, general-purpose) and plugin agents are denied
-  until you pass `model:` explicitly — one corrective round-trip, by design. Their
-  effort still inherits the session; there's no way to pin a definition we don't own.
-- **`subagent_type: fork` is always denied.** A fork ignores `model:`, so it always runs
-  on the session model — passing one looks compliant and isn't.
 - **A commit message describing destructive git gets denied** from a non-scratch
   directory. The guard inspects the command text, and an incident write-up contains
   exactly those words. Use `git commit -F <file>` and `gh pr --body-file <file>`.
@@ -287,7 +276,6 @@ which is exactly why they're never both in context.
   "finder"` resolves to sonnet at `effort=medium` per its definition, while
   `model: "sonnet"` alone still runs at the *session's* effort. A bare `model:` pin
   carries one axis and silently leaks the other.
-- The guard fails open on unparseable input, and only ever evaluates the Agent tool.
 
 ---
 
@@ -296,7 +284,6 @@ which is exactly why they're never both in context.
 | Path | What |
 |---|---|
 | `~/.claude/agents/` | The seven roles above, each pinning model and effort in frontmatter |
-| `~/.claude/hooks/agent-model-guard.mjs` | Reads the spawned agent's own definition and denies unless it pins an approved `model:` and an explicit `effort:`. Also denies inheriting spawns and `subagent_type: fork` |
 | `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f`, `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Matches quote-stripped text, so merely *mentioning* those commands in a string is fine |
 | `~/.claude/commands/mission.md` | `/mission` and `/mission end` — the full lifecycle |
 | `~/.claude/commands/review-pinned.md` | `/review-pinned <level> [target]` — invokes the pinned reviewer by name, so the workflow is chosen by the command rather than by model judgement |
@@ -349,7 +336,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-156 checks: both guard behavior matrices, every agent pinning both axes, install and
+118 checks: both guard behavior matrices, every agent pinning both axes, install and
 doctrine propagation including idempotency and the migration from older layouts,
 `setup-prompt.md` matching a fresh generation, the shipped workflow parsing and not
 shadowing the built-in `code-review`, and `sync-repo.sh` against a downstream that

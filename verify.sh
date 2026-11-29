@@ -71,79 +71,6 @@ gg "allow destructive-in-a-string"   allow "$R" 'echo "git reset --hard"'
 gg "allow non-git"                   allow "$R" 'rm -rf build'
 
 # ---------------------------------------------------------------------------
-AG="$DIR/hooks/agent-model-guard.mjs"
-FIX="$SCRATCH/agentfix"
-mkdir -p "$FIX/.claude/agents"
-cp "$DIR"/agents/*.md "$FIX/.claude/agents/" 2>/dev/null
-
-mkfix() { printf -- "---\nname: %s\n%s\n---\nbody\n" "$1" "$2" > "$FIX/.claude/agents/$1.md"; }
-mkfix no-effort       "description: x
-model: sonnet"
-mkfix no-model        "description: x
-effort: medium"
-mkfix frontier-pinned "description: x
-model: fable
-effort: high"
-mkfix bad-effort      "description: x
-model: opus
-effort: extreme"
-mkfix inherit-model   "description: x
-model: inherit
-effort: medium"
-printf 'no frontmatter at all\n' > "$FIX/.claude/agents/no-frontmatter.md"
-
-ag() { # $1=label $2=expect $3=type $4=model
-  local json out
-  json=$(node -e '
-    const [type,model,fix]=process.argv.slice(1);
-    const ti={prompt:"x"};
-    if(type) ti.subagent_type=type;
-    if(model) ti.model=model;
-    process.stdout.write(JSON.stringify({tool_name:"Agent",cwd:fix,tool_input:ti}));
-  ' "$3" "$4" "$FIX")
-  out=$(printf '%s' "$json" | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG"); rc=$?
-  if [ $rc -ne 0 ]; then bad "$1 (node exit $rc)"; return; fi
-  case "$2:$out" in
-    deny:*'"deny"'*) ok "$1" ;;
-    allow:)          ok "$1" ;;
-    *)               bad "$1 — expected $2, got: ${out:-<silent>}" ;;
-  esac
-}
-
-section "agent-model-guard"
-ag "deny  inherit (no type, no model)"  deny  ''    ''
-ag "deny  model fable"                  deny  ''    'fable'
-ag "deny  model mythos"                 deny  ''    'mythos'
-ag "deny  model claude-fable-5"         deny  ''    'claude-fable-5'
-ag "deny  model claude-mythos-5"        deny  ''    'claude-mythos-5'
-ag "deny  model inherit"                deny  ''    'inherit'
-# The two that prove the guard fails CLOSED rather than by enumeration:
-ag "deny  unknown alias (gpt-5)"        deny  ''    'gpt-5'
-ag "deny  unknown future alias"         deny  ''    'some-future-frontier'
-ag "deny  fork + explicit sonnet"       deny  'fork' 'sonnet'
-ag "deny  fork alone"                   deny  'fork' ''
-# Definition validation — the reason the hook reads the file at all:
-ag "deny  definition missing effort:"   deny  'no-effort'       ''
-ag "deny  definition missing model:"    deny  'no-model'        ''
-ag "deny  definition pins frontier"     deny  'frontier-pinned' ''
-ag "deny  definition invalid effort"    deny  'bad-effort'      ''
-ag "deny  definition model: inherit"    deny  'inherit-model'   ''
-ag "deny  definition has no frontmatter" deny 'no-frontmatter'  ''
-for f in "$DIR"/agents/*.md; do
-  a=$(basename "$f" .md)
-  ag "allow house type $a" allow "$a" ''
-done
-ag "allow model sonnet"                 allow ''    'sonnet'
-ag "allow model opus"                   allow ''    'opus'
-ag "allow model haiku"                  allow ''    'haiku'
-ag "allow version-pinned claude-opus-5" allow ''    'claude-opus-5'
-ag "allow builtin + explicit model"     allow 'general-purpose' 'sonnet'
-ag "deny  builtin without model"        deny  'general-purpose' ''
-
-out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG")
-[ -z "$out" ] && ok "non-Agent tool ignored" || bad "non-Agent tool: $out"
-out=$(printf '%s' 'not json' | env -u CLAUDE_PROJECT_DIR HOME="$FIX" node "$AG")
-[ -z "$out" ] && ok "unparseable input fails open" || bad "unparseable: $out"
 
 # ---------------------------------------------------------------------------
 section "doctrine covers task tracking"
@@ -508,8 +435,8 @@ grep -q 'session-protocol' "$MHSET" && bad "session-protocol entry survived merg
   || ok "session-protocol entry removed by merge-hook"
 grep -q '"SessionStart"' "$MHSET" && bad "empty SessionStart key left behind" \
   || ok "empty SessionStart key removed"
-grep -q 'agent-model-guard' "$MHSET" && ok "agent-model-guard present after remove()" \
-  || bad "agent-model-guard missing after remove()"
+grep -q 'agent-model-guard' "$MHSET" && bad "retired agent-model-guard survived merge-hook" \
+  || ok "retired agent-model-guard removed by merge-hook"
 grep -q 'git-destruction-guard' "$MHSET" && ok "git-destruction-guard present after remove()" \
   || bad "git-destruction-guard missing after remove()"
 grep -q 'echo unrelated' "$MHSET" && ok "unrelated UserPromptSubmit entry survived remove()" \
@@ -523,7 +450,7 @@ grep -qi 'removed' "$SCRATCH/mh2.log" && bad "second merge-hook run reported fur
 # ---------------------------------------------------------------------------
 section "install.sh migrates the old layout (scratch HOME)"
 H4="$SCRATCH/home4"; mkdir -p "$H4/.claude/hooks"
-cp "$DIR/hooks/agent-model-guard.mjs" "$H4/.claude/hooks/" 2>/dev/null
+printf '// retired\n' > "$H4/.claude/hooks/agent-model-guard.mjs"
 printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$H4/.claude/hooks/session-protocol.sh"
 cat > "$H4/.claude/settings.json" <<'JSON'
 {
@@ -537,6 +464,8 @@ JSON
 CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
 [ -f "$H4/.claude/hooks/session-protocol.sh" ] && bad "install.sh left session-protocol.sh in place" \
   || ok "install.sh removed retired session-protocol.sh"
+[ -f "$H4/.claude/hooks/agent-model-guard.mjs" ] && bad "install.sh left the retired agent-model-guard.mjs in place" \
+  || ok "install.sh removed the retired agent-model-guard.mjs"
 grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json still references session-protocol after install.sh" \
   || ok "install.sh stripped session-protocol from settings.json"
 
@@ -758,7 +687,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # A repo that tracks .claude/hooks/ gives every mission worktree its own copy.
   # --scan must count the repo once, and syncing INTO a worktree must be refused.
   mkdir -p "$DOWN/.claude/worktrees/wt-fake/.claude/hooks"
-  cp "$DIR/hooks/agent-model-guard.mjs" "$DOWN/.claude/worktrees/wt-fake/.claude/hooks/"
+  cp "$DIR/hooks/git-destruction-guard.mjs" "$DOWN/.claude/worktrees/wt-fake/.claude/hooks/"
   n=$(bash "$DIR/sync-repo.sh" --scan "$SCRATCH" 2>/dev/null | grep -c 'unstamped\|—' || true)
   hits=$(bash "$DIR/sync-repo.sh" --scan "$SCRATCH" 2>/dev/null | grep -c '/.claude/worktrees/' || true)
   [ "$hits" -eq 0 ] && ok "--scan ignores nested mission worktrees" \
