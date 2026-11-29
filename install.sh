@@ -124,5 +124,4 @@ fi
 
 echo
 echo "Done. Restart Claude Code sessions to pick up the agent types and commands."
-echo "Note: the guard now requires every house agent to pin model AND effort, so"
-echo "hooks and agents must move together — always re-run this after a git pull."
+echo "Re-run this after every git pull: it also retires what upstream removed."

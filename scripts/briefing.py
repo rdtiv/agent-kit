@@ -1,4 +1,4 @@
-"""Print the figures an executive briefing needs, for the /briefing command.
+"""Print the figures an executive briefing needs, for the /exec-briefing command.
 
 For the repository the calling session is in: when the last briefing was, every
 live session with its context level now and at the last briefing, how fast each

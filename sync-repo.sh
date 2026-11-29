@@ -55,8 +55,8 @@ if [ "${1:-}" = "--scan" ]; then
              -not -path '*/.claude/worktrees/*' \
              -print0)
   # The worktrees exclusion is load-bearing, not tidiness. A repo that tracks
-  # .claude/hooks/ in git gives every mission worktree its own full copy, so
-  # without it one repo with four live missions reports as five installs — and
+  # .claude/hooks/ in git gives every worktree its own full copy, so
+  # without it one repo with four live worktrees reports as five installs — and
   # invites someone to sync into an ephemeral checkout that is about to be
   # removed.
   if [ "$found" -eq 0 ]; then
@@ -102,10 +102,10 @@ REPO="$(cd "$REPO_ARG" && pwd)"
 # opposite things:
 #
 #   accidental — pointing at a live MISSION worktree. Ephemeral, removed at
-#     /mission end, so the sync is thrown away. This is what the default catches.
+#     after its merge, so the sync is thrown away. This is what the default catches.
 #   deliberate — a worktree provisioned specifically to carry the sync PR. This
 #     is the RECOMMENDED flow: the alternative is syncing into the main checkout
-#     and committing from there, which the mission doctrine forbids ("the main
+#     and committing from there, which the coordination rule forbids ("the main
 #     checkout is the integration ground; feature commits never happen there").
 #
 # An earlier revision refused both, which forced every sync through the main
@@ -124,7 +124,7 @@ case "$REPO" in
       exit 1
     fi
     echo "note: syncing into a worktree (--allow-worktree). Commit and PR from here;" >&2
-    echo "      do not let /mission end remove it before the PR is open." >&2
+    echo "      do not remove that worktree before the PR is open." >&2
     echo >&2
     ;;
 esac
@@ -158,7 +158,7 @@ trap cleanup_tmp EXIT
 # artifacts: a repo's own hook, its own slash commands. Absence from agent-kit is
 # not evidence of retirement, and where .claude/ is gitignored the deletion is
 # unrecoverable. Only paths named in the manifest are removed.
-retired_paths() { # $1 = subdir filter ("hooks" | "commands" | "scripts" | "workflows")
+retired_paths() { # $1 = subdir filter ("hooks" | "commands" | "scripts" | "workflows" | "agents")
   local manifest="$CI_DIR/settings/retired.md" line
   [ -f "$manifest" ] || return 0
   while IFS= read -r line; do
@@ -169,7 +169,7 @@ retired_paths() { # $1 = subdir filter ("hooks" | "commands" | "scripts" | "work
   done < "$manifest"
 }
 
-retire_from() { # $1 = subdir ("hooks" | "commands" | "scripts" | "workflows")
+retire_from() { # $1 = subdir ("hooks" | "commands" | "scripts" | "workflows" | "agents")
   local rel dest
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
@@ -370,6 +370,14 @@ for (const name of canonicalNames) {
   const canonicalPath = join(canonicalDir, `${name}.md`);
   const targetPath = join(targetDir, `${name}.md`);
 
+  // A seat role (cos, dev, architect, ...) is a main-thread agent installed at user
+  // scope only. A downstream file of the same name is the repo's own, possibly an
+  // older subagent body, so its model and effort are never patched from a role.
+  if (/Main-thread role/.test(readFileSync(canonicalPath, "utf8").split(/\r?\n---/)[0])) {
+    if (existsSync(targetPath)) console.log(`[agent:${name}] seat role — user scope only; downstream file left as the repo's own`);
+    continue;
+  }
+
   if (!existsSync(targetPath)) {
     console.log(`[agent:${name}] MISSING downstream (present in agent-kit only)`);
     continue;
@@ -459,6 +467,7 @@ for (const name of downstreamNames) {
   }
 }
 NODE_AGENTS_EOF
+retire_from "agents"
 echo
 
 while IFS= read -r line; do

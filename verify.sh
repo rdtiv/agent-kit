@@ -278,7 +278,7 @@ else
   # also closes a pre-existing gap: scripts/ retirement already runs in
   # sync-repo.sh (retire_from "scripts") but this cross-check never covered it.
   gone=$(git -C "$DIR" diff --name-only --diff-filter=D origin/main...HEAD 2>/dev/null \
-         | grep -E '^(hooks|commands|scripts|workflows)/' || true)
+         | grep -E '^(hooks|commands|scripts|workflows|agents)/' || true)
   miss=0
   # read, not `for p in $gone` — an unquoted expansion word-splits and glob-expands
   # any deleted path containing a space or a metacharacter.
@@ -543,6 +543,10 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     > "$DOWN/.claude/settings.json"
   # Retirement candidates: named in settings/retired.md.
   printf '# orchestrate (retired)\n' > "$DOWN/.claude/commands/orchestrate.md"
+  # A repo's own architect subagent from before v2, and a retired helper.
+  printf -- '---\nname: architect\ndescription: x\nmodel: opus\neffort: xhigh\n---\nYou write work-package specs.\n' > "$DOWN/.claude/agents/architect.md"
+  cp "$DOWN/.claude/agents/architect.md" "$SCRATCH/architect-seed.md"
+  printf -- '---\nname: documentarian\ndescription: x\nmodel: opus\neffort: high\n---\nYou write docs.\n' > "$DOWN/.claude/agents/documentarian.md"
   printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$DOWN/.claude/hooks/session-protocol.sh"
   # Repo-OWNED artifacts agent-kit knows nothing about. These must SURVIVE.
   # An earlier revision retired anything without an upstream counterpart, which
@@ -589,6 +593,11 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || ok "sync-repo retired commands/orchestrate.md"
   [ -f "$DOWN/.claude/hooks/session-protocol.sh" ] && bad "hooks/session-protocol.sh not retired by sync-repo" \
     || ok "sync-repo retired hooks/session-protocol.sh"
+  [ -f "$DOWN/.claude/agents/documentarian.md" ] && bad "agents/documentarian.md not retired by sync-repo" \
+    || ok "sync-repo retired agents/documentarian.md"
+  cmp -s "$SCRATCH/architect-seed.md" "$DOWN/.claude/agents/architect.md" \
+    && ok "a repo's own architect agent is not patched from the architect seat role" \
+    || bad "sync-repo patched a downstream architect.md from the seat role"
 
   # The other half, and the more expensive one to get wrong.
   [ -f "$DOWN/.claude/hooks/vercel-env-pull.sh" ] \
@@ -635,10 +644,12 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || bad "unrelated hook lost during sync retirement"
 
   bodies_after=$(sed -n '/^---$/,/^---$/!p' /dev/null 2>/dev/null; \
-    for f in "$DOWN"/.claude/agents/*.md; do awk 'f{print} /^---$/{c++} c==2 && !f{f=1}' "$f"; done | shasum | cut -d' ' -f1)
-  # Compare bodies only (frontmatter is expected to change).
+    for f in "$DOWN"/.claude/agents/*.md; do [ "$(basename "$f")" = architect.md ] && continue
+      awk 'f{print} /^---$/{c++} c==2 && !f{f=1}' "$f"; done | shasum | cut -d' ' -f1)
+  # Compare bodies only (frontmatter is expected to change). architect.md is the repo's
+  # own subagent in this fixture, checked separately above.
   bodies_src=$(for f in "$DIR"/agents/*.md; do
-      n=$(basename "$f"); sed 's/^You are/House-customized. You are/' "$f" \
+      n=$(basename "$f"); [ "$n" = architect.md ] && continue; sed 's/^You are/House-customized. You are/' "$f" \
         | awk 'f{print} /^---$/{c++} c==2 && !f{f=1}'; done | shasum | cut -d' ' -f1)
   [ "$bodies_after" = "$bodies_src" ] && ok "agent bodies byte-identical after sync" \
     || bad "agent bodies were modified by sync"

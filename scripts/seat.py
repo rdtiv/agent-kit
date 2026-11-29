@@ -42,7 +42,18 @@ def session_record() -> dict | None:
 
 
 def project_name(cwd: str) -> str:
-    """The main checkout's folder name, so every worktree of a repository shares one project."""
+    """The main checkout's folder name, so every worktree of a repository shares one project.
+
+    A worktree removed after its merge leaves the seat's cwd pointing nowhere, so walk up
+    to the folder that still exists (a removed `.claude/worktrees/<x>` resolves to its
+    main checkout) before asking git.
+    """
+    path = Path(cwd)
+    if "/.claude/worktrees/" in cwd:
+        path = Path(cwd.split("/.claude/worktrees/", 1)[0])
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    cwd = str(path)
     r = subprocess.run(
         ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True,

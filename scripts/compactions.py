@@ -8,17 +8,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from _project import repo_root, transcript_dirs  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("since", nargs="?", default="1970-01-01")
+ap.add_argument("since", nargs="?", default="1970-01-01", help="local date or time, e.g. '2026-11-01 09:00'")
 ap.add_argument("--project", default=None, help="the repository (default: this one)")
 args = ap.parse_args()
-SINCE = args.since
+SINCE = datetime.fromisoformat(args.since).astimezone().astimezone(timezone.utc)
 
 
 def ts(row: dict) -> datetime | None:
@@ -38,7 +38,7 @@ for proj in transcript_dirs(repo_root(args.project)):
                 title = row.get("customTitle") or title
             if row.get("subtype") == "compact_boundary":
                 when = ts(row)
-                if when and when.isoformat() >= SINCE:
+                if when and when >= SINCE:
                     meta = row.get("compactMetadata") or {}
                     gap = (when - last_turn).total_seconds() / 60 if last_turn else -1
                     kind = "IDLE" if gap >= 50 else "full"

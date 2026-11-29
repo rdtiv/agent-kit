@@ -18,6 +18,9 @@
   otherwise write — listing it would turn this manifest into the very "delete what
   I don't recognise" behaviour the paragraph above exists to prevent.
 
+  install.sh retires every entry at user scope. sync-repo.sh retires hooks/, commands/,
+  scripts/, workflows/ and agents/ entries downstream; rules/ entries are user scope only.
+
   Format: one repo-relative path per line. Blank lines and <!-- --> comments ignored.
 -->
 
