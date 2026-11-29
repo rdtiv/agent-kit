@@ -337,6 +337,10 @@ BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scrip
 [ $rc -eq 0 ] && ok "board.py never fails a seat's start (exit 0)" || bad "board.py exited $rc"
 printf '%s' "$BO" | grep -q 'channels create .*/status' && printf '%s' "$BO" | grep -q 'post .*checked in.*--as proj-cos' \
   && ok "check-in makes the channel, then posts as the seat" || bad "check-in dry run: $BO"
+mkdir -p "$SCRATCH/My.Repo"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'channels create my-repo/status' \
+  && ok "a repo named with capitals or dots gets a channel Board accepts" || bad "channel not slugged: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"

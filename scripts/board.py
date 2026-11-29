@@ -19,7 +19,7 @@ Usage: uv run python ~/.claude/scripts/board.py checkin
 status takes --attach <file>; /handoff attaches the seat's handoff, so fetch-handoff can
 bring the latest copy to a machine that has none (the other Mac). It never overwrites a
 local handoff.
-Options: --channel <path> (default <repo>/status), --seat <name> (default: this session's
+Options: --channel <path> (default <repo>/status, the repo's name in lowercase), --seat <name> (default: this session's
 seat), --dry-run (print, run nothing)
 
 CLI behaviour relied on, from the Vercel CLI 68.0.0 docs (vercel.com/docs/board/cli-reference)
@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -46,6 +47,17 @@ sys.path.insert(0, str(Path(__file__).parent))
 from seat import HANDOFFS, project_name, role_of, seat_name, session_record  # noqa: E402
 
 STATES = {"working", "blocked", "done", "handoff", "off"}
+
+
+def channel_slug(name: str) -> str:
+    """A folder name as Board accepts it in a channel path.
+
+    Board refuses a channel segment outside ^[a-z0-9][a-z0-9_-]*$ (seen 2026-11-29 on
+    a repo named with capitals: "Invalid request: `name` should match pattern ..."),
+    so a repo like `Web` or `My.App` posts to `web/status` or `my-app/status`.
+    """
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).lstrip("_-")
+    return slug or "repo"
 
 
 def board_args() -> list[str]:
@@ -184,7 +196,7 @@ def main() -> None:
     if not seat:
         print("board: this session has no seat name, so it does not check in. Run /rename <seat> first.")
         return
-    channel = channel or f"{project}/status"
+    channel = channel or f"{channel_slug(project)}/status"
     tf = thread_file(project, seat)
     stamp = datetime.now().astimezone().strftime("%H:%M")
     if not board_args() and not dry:
