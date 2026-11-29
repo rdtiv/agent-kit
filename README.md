@@ -1,103 +1,40 @@
 # agent-kit
 
-A Claude Code kit for running a project as a small, long-lived team of sessions led by
-a chief of staff. Each session is a **seat** started in a **role** (cos, dev, review,
-lead, …), with a charter that says what it does and a handoff that carries it across
-`/clear`. cos opens the seats the work needs, routes the work, runs the review and
-merges. Work goes ahead on written checks; the owner's word is kept for what no check
-can judge.
+A Claude Code kit for running each project as a small team of long-lived sessions,
+led by a chief of staff.
 
-Install it once per machine. It adds nine seat roles with their charters, helper agents
-that pin their own model and effort, one always-loaded coordination rule, workload packs
-a project turns on, the seat commands (`/handoff`, `/ready`, `/exec-briefing`), the ops
-scripts, and two hooks.
+Each session is a **seat** started in a **role**: cos, dev, review, lead and so on. It
+carries a **charter** that says what the role does, and a **handoff** that carries its
+state across `/clear`. cos opens the seats the work needs, routes the work, runs the
+review and merges. Work goes ahead on written checks; the owner's word is kept for what
+no check can judge. Each project reports its status to its own channel on
+[Vercel Board](https://vercel.com/docs/board).
 
----
-
-## Background: the Claude 5 generation
-
-Skip this if you already work with these models daily. It's here because the design
-below only makes sense against what changed in this generation.
-
-| Model | Context | $/M in | $/M out | Shape of work |
-|---|---|---|---|---|
-| **Fable 5** | 1M | $10 | $50 | The hardest, longest-running, most ambiguous problems |
-| **Opus 5** | 1M | $5 | $25 | Complex agentic coding and enterprise work |
-| **Sonnet 5** | 1M | $3 | $15 | Near-Opus quality on coding and agentic work, at Sonnet cost |
-| **Haiku 4.5** | 200K | $1 | $5 | Fast and cheap for simple, well-bounded tasks |
-
-*(Haiku has no 5-generation release yet, so the fast tier is still 4.5 — worth knowing,
-since it also means a smaller context window than the rest.)*
-
-Four changes matter for anything that coordinates subagents.
-
-**Reasoning depth became a dial, and it is now the main cost lever.** Earlier models
-took a fixed thinking-token budget. That's gone — 5-generation models reject it — and
-depth is set with an `effort` level from `low` to `max`, defaulting to `high`. This is
-a bigger deal than it sounds: near the top of the ladder, effort moves more tokens than
-switching model tier does. Two runs on the same model at different effort can differ in
-cost by more than the gap between two adjacent models.
-
-**Cheap models got good enough to be real workers.** Sonnet 5 lands close to Opus on
-coding and agentic tasks. Handing execution to a cheaper tier used to be a real quality
-trade; now it mostly isn't, provided the work has already been specified. That single
-fact is what makes a planner/worker split worth building around rather than just
-tolerating.
-
-**They behave differently, and in opposite directions.** Opus 5 delegates to subagents
-*readily* — the previous generation under-reached and had to be pushed, this one needs
-a cap. Fable 5 goes further and is genuinely good at sustaining many parallel
-subagents, so it wants the opposite advice: delegate freely, asynchronously, and keep
-them long-lived. Guidance written for one is wrong for the other.
-
-**They need less instruction, not more.** Anthropic removed over 80% of Claude Code's
-system prompt for these models with no measured loss, because they handle by judgment
-what earlier models needed spelled out. Prompts and rule files tuned for a previous
-generation tend to be *over*-prescriptive now, and can make output worse rather than
-better.
-
-The last two are why this repo enforces things in hooks and keeps its prose short:
-behavior guidance ages badly across a model generation, and mechanical constraints
-don't.
+```text
+you ──► cos (one per project) ──► seats: dev, review, leads …  ──► PR ──► review ──► checks ──► merge
+                     │                                                                  │
+                     └──────────────── status to <repo>/status on Board ◄───────────────┘
+```
 
 ---
 
 ## Why
 
-Claude Code lets a session spawn subagents. Left alone, three things go wrong.
+Running real projects with Claude Code taught a few things the platform doesn't give you
+by itself:
 
-**Subagents silently inherit the session's model and reasoning effort.** The `model`
-parameter is optional, so a subagent doing mechanical work — reading files, applying a
-written spec — quietly runs on the frontier model at whatever depth the session was
-set to. It works, and it costs several times what it should. Effort is worse than
-model here: it's not a parameter the harness exposes at all, so nothing can observe it
-at spawn time.
-
-**Runs aren't reproducible.** If the tier a subagent used depends on whatever the
-session happened to be set to that day, two runs of the same work aren't comparable,
-and neither is their cost.
-
-**Agents will clear things that block them.** A review agent that finds a dirty
-working tree will, given a shell, "fix" it. On a machine running several sessions at
-once, that tree may hold someone else's uncommitted work.
-
-The first two are handled by helper definitions that pin their own model and effort:
-use a helper and the tier is decided once, in a file. Forks and built-in types are
-allowed, and spend is watched by the budget rather than refused by a hook. The third
-is a hook, because prose in a prompt is a suggestion and a `PreToolUse` hook is not.
-
-**On cost, honestly.** Read the table above and the spread is about 1.7× from Opus to
-Sonnet, 3.3× from Fable — real, but not the order of magnitude people assume. The more
-durable reasons to pin are reproducibility, and the fact that the tiers draw on
-separate rate-limit buckets, so pinned workers never contend with the orchestrator's
-own turns. Effort compounds it: an unpinned worker can be running several times deeper
-than the job needs, on top of running on the wrong model.
-
-This mirrors what others have measured independently: a frontier model planning with
-cheaper models executing beats frontier-everywhere on both quality and cost, because
-only a few moments in a task — the decomposition, the design calls — actually need
-frontier reasoning. Once those collapse into an explicit spec, a cheaper model just
-follows it.
+- **Seats outlive conversations.** A seat with a named handoff picks up exactly where it
+  left off after `/clear` or a compaction. A fresh session without one starts blind.
+- **One coordinator owns merges, shared resources and production.** When every session
+  can merge or load, mistakes come from whichever agent acted on its own call.
+- **Written checks beat permission prompts.** A merge goes ahead when the review is
+  posted, the checks are green and the preview is built. A failed check goes to the
+  owner. The owner's word is kept for a short list: rules files, credentials, the only
+  copy of anything, which model the product's users get, and spend past the budget.
+- **Less standing instruction is better.** Current models need less, not more. One
+  always-loaded rule covers every project; packs and charters load only where they apply.
+- **Remove scaffolding as the platform catches up.** v2 retired its own subagent pinning
+  hook and the `/mission` command once Claude Code's built-ins covered them.
 
 ---
 
@@ -205,7 +142,7 @@ Sync agent-kit into <path-to-my-repo>.
 2. Then ./sync-repo.sh <path-to-my-repo> --dry-run and show me the full report —
    especially anything it says it would retire, and any .gitignore warning.
 3. If that looks right: create a worktree in that repo for the sync
-   (git worktree add .claude/worktrees/wt-infra-sync -b chore/sync origin/main),
+   (git worktree add .claude/worktrees/wt-kit-sync -b chore/sync origin/main),
    run the sync into it with --allow-worktree, and open a PR from there.
 
 Do not commit to that repo's main checkout, and do not touch its agent bodies —
@@ -337,14 +274,14 @@ Cloud sessions don't see `~/.claude`, so a repo that runs them needs its own cop
 ./sync-repo.sh ~/dev/myrepo --dry-run    # see what would change
 
 # Sync into a worktree, so the commit doesn't land on your integration ground:
-git -C ~/dev/myrepo worktree add .claude/worktrees/wt-infra-sync -b chore/sync origin/main
-./sync-repo.sh ~/dev/myrepo/.claude/worktrees/wt-infra-sync --allow-worktree
+git -C ~/dev/myrepo worktree add .claude/worktrees/wt-kit-sync -b chore/sync origin/main
+./sync-repo.sh ~/dev/myrepo/.claude/worktrees/wt-kit-sync --allow-worktree
 # commit + PR from that worktree, then remove it
 ```
 
 It splits the tree by who owns what. **Hooks** are pure mechanism and get overwritten.
-**Agent frontmatter** is owned here and patched in place. **Agent bodies belong to the
-repo** — its own lint commands, house review conventions — and are never written, only
+**Helper agent frontmatter** is owned here and patched in place; seat roles are user
+scope only and never synced. **Agent bodies belong to the repo** — its own lint commands, house review conventions — and are never written, only
 reported as drift. `settings.json` is merged, so unrelated hooks survive. Files removed
 upstream are retired downstream. `.gitignore` is reported on but never edited: if
 `.claude/*` is ignored, it needs `!.claude/agents/`, `!.claude/hooks/`,
@@ -369,13 +306,14 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-129 checks: both guard behavior matrices, every agent pinning both axes, install and
-doctrine propagation including idempotency and the migration from older layouts,
-`setup-prompt.md` matching a fresh generation, the shipped workflow parsing and not
-shadowing the built-in `code-review`, and `sync-repo.sh` against a downstream that
-carries both retired artifacts *and* its own repo-owned hooks, commands and workflows
-— the latter must survive a sync untouched, including a workflow that collides with
-ours by name. Everything runs against scratch copies; it never writes to `$HOME`, to
+129 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+pinning both its model and effort, install and rule propagation (including idempotency,
+the retirement of what earlier versions installed, and the migration from older
+layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
+shipping, the shipped workflow parsing and not shadowing the built-in `code-review`, and
+`sync-repo.sh` against a downstream that carries retired artifacts *and* its own
+repo-owned hooks, commands, agents and workflows. The latter must survive a sync
+untouched. Everything runs against scratch copies; it never writes to `$HOME`, to
 this repo, or to any downstream.
 
 ---
