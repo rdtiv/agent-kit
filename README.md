@@ -1,12 +1,16 @@
-# claude-infra
+# agent-kit
 
-A portable Claude Code setup that makes multi-agent work **predictable, cost
-effective, and safe to run unattended** — by pinning which model each kind of subagent
-uses, and enforcing it in a hook rather than hoping a prompt is followed.
+A Claude Code kit for running a project as a small, long-lived team of sessions led by
+a chief of staff. Each session is a **seat** started in a **role** (cos, dev, review,
+lead, …), with a charter that says what it does and a handoff that carries it across
+`/clear`. cos opens the seats the work needs, routes the work, runs the review and
+merges. Work goes ahead on written checks; the owner's word is kept for what no check
+can judge.
 
-Install it once per machine. It adds a set of named agent roles, two guardrails, and
-two commands — one that runs a piece of work end to end, one that reviews a diff on
-that same pinned fleet.
+Install it once per machine. It adds nine seat roles with their charters, helper agents
+that pin their own model and effort, one always-loaded coordination rule, workload packs
+a project turns on, the seat commands (`/handoff`, `/ready`, `/exec-briefing`), the ops
+scripts, and two hooks.
 
 ---
 
@@ -99,27 +103,51 @@ follows it.
 
 ## What you get
 
-**Nine seat roles**, each a main-thread agent with a charter in `charters/`. Start a session in a role with `claude --agent <role> -n <seat>`:
-`cos`, `dev`, `review`, `lead`, `architect`, `researcher`, `docs`, `analyst`, `ops`.
-`charters/catalogue.md` holds the team sizes and seat names. Each role runs on opus at high effort.
+**Nine seat roles.** Each is a main-thread agent with a charter in `charters/`. Start a
+session in a role with `claude --agent <role> -n <project>-<role>`; a project can make
+one the default with `"agent": "cos"` in its `.claude/settings.json`.
 
-**Five helper agents** a seat calls as subagents, each pinning both its model and its reasoning effort:
+| Role | Job |
+|---|---|
+| `cos` | Coordinates one project: opens seats, routes work, runs the gate, merges. Writes no product code |
+| `dev` | Builds one piece of work at a time in its own worktree, one PR each |
+| `review` | Runs `/code-review` on every PR by number and sees the findings answered |
+| `lead` | Holds one area's rules and approves work in it: design (UI and UX), prompts, copy |
+| `architect` | Owns how the product is built: data shape, engines, migrations |
+| `researcher` | Owns plans and proof: research, harnesses, scored comparisons |
+| `docs` | Keeps documents true and verifies docs-only PRs |
+| `analyst` | The solo seat of an analysis repository |
+| `ops` | Across projects: measures and tunes how the teams run |
+
+`charters/catalogue.md` holds the team sizes, the seat names and the command that opens
+each seat.
+
+**Six helper agents** a seat calls as subagents, each pinning its own model and effort:
 
 | Helper | Model | Effort | For |
 |---|---|---|---|
-| `scout` | sonnet | medium | Read-only recon — map a subsystem, find call sites |
+| `scout` | sonnet | medium | Read-only recon: map a subsystem, find call sites |
 | `finder` | sonnet | medium | Hunt one angle of a diff, report every candidate |
 | `implementor` | sonnet | medium | Execute one written work package |
 | `reproducer` | sonnet | high | Make a confirmed finding actually happen, in a sandbox |
 | `verifier` | opus | high | Adversarially judge one finding against the code |
+| `drafter` | opus | high | Write judgment-bearing rows or prose against a schema |
 
-**One guardrail.** A hook refuses working-tree-destroying git outside a worktree or
-scratch path.
+Forks and built-in agent types are fine too; nothing refuses them.
 
-**Two commands.** `/mission` provisions a worktree, runs the work through recon → spec
-→ implement → review → PR, and decommissions cleanly. `/review-pinned` runs that review
-step on its own, over any diff you point it at — scope, hunt, verify, and optionally
-reproduce, every stage on a pinned role.
+**One coordination rule**, loaded in every session: how seats and messages work, what
+goes ahead on written checks, the budget, what needs the owner's word, and the rules
+every project shares. **Working preferences** load beside it.
+
+**Five workload packs** (`packs/`): web, data, AI, research and analysis. A project
+imports the ones that fit, for example `@~/.claude/packs/web.md` in its CLAUDE.md.
+
+**Seat commands.** `/handoff` writes a seat's handoff before `/clear`; `/ready` picks it
+up in the fresh session; `/exec-briefing` gives the owner one page across the seats.
+Handoffs live at `~/dev/handoffs/<project>/<seat>.md`.
+
+**Two hooks.** One refuses working-tree-destroying git outside a worktree or scratch
+path. The other, after a compaction, points the seat back at its handoff and charter.
 
 ---
 
@@ -129,7 +157,7 @@ If you'd rather not run it yourself, skip to [Let Claude install it](#let-claude
 and paste the prompt there into a Claude Code session.
 
 ```sh
-git clone https://github.com/rdtiv/claude-infra.git && cd claude-infra
+git clone https://github.com/rdtiv/agent-kit.git && cd agent-kit
 ./install.sh
 ```
 
@@ -145,9 +173,9 @@ Paste this into a fresh Claude Code session. It covers a first install and an
 update, including the one step the installer deliberately won't do for you.
 
 ```text
-Install claude-infra on this machine.
+Install agent-kit on this machine.
 
-1. Clone https://github.com/rdtiv/claude-infra.git into ~/dev (or pull if it's
+1. Clone https://github.com/rdtiv/agent-kit.git into ~/dev (or pull if it's
    already there), then run ./install.sh from the repo root.
 2. Show me the installer's output, including anything it says it retired.
 3. If it warns that ~/.claude/CLAUDE.md still has a legacy
@@ -161,16 +189,16 @@ Install claude-infra on this machine.
 Don't modify anything outside ~/.claude and the clone.
 ```
 
-**After it finishes, restart your sessions.** Then start real work with `/model`
-(pick the tier) followed by `/mission <issue# | pr# | description>`.
+**After it finishes, restart your sessions.** Then start a project's first seat with
+`claude --agent cos -n <project>-cos` in its repository.
 
 ### Let Claude set up a repository
 
 For a repo whose cloud sessions need their own copy — run this from a session in
-the **claude-infra** clone:
+the **agent-kit** clone:
 
 ```text
-Sync claude-infra into <path-to-my-repo>.
+Sync agent-kit into <path-to-my-repo>.
 
 1. Run ./sync-repo.sh --scan ~/dev first and show me which repos already have an
    install and at what version.
@@ -187,20 +215,20 @@ those are the repo's own.
 ### Updating from a previous version
 
 ```sh
-cd claude-infra && git pull && ./install.sh
+cd agent-kit && git pull && ./install.sh
 ```
 
 Three things worth knowing:
 
-**Always use `./install.sh` — never copy files by hand.** The guard requires every
-agent to pin both model and effort, so hooks and agent files have to move together.
-Copying one without the other denies every agent role until the other lands. The
-installer copies both.
+**Always use `./install.sh` — never copy files by hand.** The charters, agents, rules,
+hooks and settings entries have to move together, and the installer also retires what
+an earlier version left behind.
 
 **The installer retires things, not just adds them.** Artifacts removed upstream are
 deleted from `~/.claude` and unwired from your `settings.json` on the next run. If an
-earlier version installed a `session-protocol.sh` hook or an `orchestrate.md` command,
-those go away automatically — you don't need to hunt for them.
+earlier version installed `/mission`, the subagent pinning hook, the old delegation
+rule, a `session-protocol.sh` hook or an `orchestrate.md` command, those go away
+automatically.
 
 **One thing the installer deliberately won't touch.** Early versions appended a
 `## Delegation & session modes` section to `~/.claude/CLAUDE.md`. Doctrine now ships as
@@ -215,24 +243,31 @@ Re-running the installer is always safe; it's idempotent.
 
 ## Using it
 
-**1. Pick the tier** with `/model`:
+**1. Start the project's cos** in its repository:
 
-- **Fable** when you're in the loop, clarifying unknowns as the work proceeds. Hard or
-  ambiguous problems where the bottleneck is articulating what nobody knows yet.
-- **Opus** for decomposable work meant to run unattended — strongest when handed the
-  full specification up front and left alone.
+```text
+claude --agent cos -n <project>-cos
+```
 
-**2. Start the work** with `/mission <issue# | pr# | description>`.
+cos reads its charter. With a handoff it picks up where it left off; without one it reads
+the situation, sets up what the project lacks, and opens the first team, starting with
+itself and one dev.
 
-`/mission` provisions a worktree from the default branch, opens a task list, runs recon
-→ specs → implementation → adversarial review → your repo's PR gate, and keeps commits
-out of your main checkout. `/mission end` decommissions: verifies nothing is unmerged,
-removes every worktree it created, and reconciles loose ends onto the kickoff issue.
+**2. Seats come and go through cos.** cos opens each seat in its own Herdr tab with
+`claude --agent <role> -n <project>-<role>`, hands it a brief, and reports to the
+project's Board channel. Before a `/clear`, a seat runs `/handoff`; the fresh session
+runs `/ready`.
 
-**3. Review locally before the remote gate** with `/review-pinned <level> [target]`.
+**3. Solo work** is a plain session in the dev role, in its own worktree:
+`claude -w <name> --agent dev`.
 
-A mission already runs this as its review step. The command exists so you can also aim
-it at a diff on its own — a PR number, a branch, a ref range, a path, or a free-form
+**4. Review before every merge.** The review seat (or cos, in a small build) runs
+`/code-review high --comment <PR>` by PR number, from its own checkout.
+
+**5. The pinned review** is still here as `/review-pinned <level> [target]`, run beside
+`/code-review` on the first PRs.
+
+It reviews any diff you aim it at — a PR number, a branch, a ref range, a path, or a free-form
 narrowing like `only src/auth`, all passed through verbatim as scope guidance:
 
 ```text
@@ -252,17 +287,11 @@ passes missed.
 
 Run it to clean **before** inviting a remote or CI reviewer, never alongside one: two
 reviewers working the same diff land duplicate and conflicting fixes on one branch, and
-you end up rebasing your own work onto a reviewer's equivalent commit. The built-in
-`/code-review` reaches the vendor's own reviewer and is deliberately left in place — use
-it for a second, differently-built opinion, not as a substitute for this one.
+you end up rebasing your own work onto a reviewer's equivalent commit. The review seat's
+`/code-review` is the gate; this pinned review runs beside it on the first PRs, and
+retires once `/code-review` matches what it finds.
 
-Two commands and a tier is the whole interface. Small conversational work needs none of
-it — plain prompting is fine.
-
-There's no separate "build contract" to invoke. `/mission` carries it, and emits
-delegation guidance matched to the tier you chose: Opus is told to cap delegation,
-Fable to use subagents freely and asynchronously. Those are opposite instructions,
-which is exactly why they're never both in context.
+Small conversational work needs none of this: plain prompting is fine.
 
 ---
 
@@ -283,13 +312,16 @@ which is exactly why they're never both in context.
 
 | Path | What |
 |---|---|
-| `~/.claude/agents/` | The seven roles above, each pinning model and effort in frontmatter |
+| `~/.claude/agents/` | The nine seat roles and the six helpers |
+| `~/.claude/charters/` | A charter per role, and `catalogue.md` |
+| `~/.claude/packs/` | The workload packs a project imports |
+| `~/.claude/rules/agent-kit-coordination.md` | The always-loaded coordination rule. Installer-owned and overwritten every run |
+| `~/.claude/rules/agent-kit-preferences.md` | The owner's working preferences, loaded beside it |
+| `~/.claude/commands/` | `/handoff`, `/ready`, `/exec-briefing`, `/review-pinned` |
+| `~/.claude/scripts/` | What a seat runs: `seat.py`, `briefing.py`, `fleet.py`, `landed.sh` (is every file of a branch landed?), and the ops scripts `compactions.py`, `first_turn.py`, `wt_audit.py`, each taking `--project` |
 | `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f`, `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Matches quote-stripped text, so merely *mentioning* those commands in a string is fine |
-| `~/.claude/commands/mission.md` | `/mission` and `/mission end` — the full lifecycle |
-| `~/.claude/commands/review-pinned.md` | `/review-pinned <level> [target]` — invokes the pinned reviewer by name, so the workflow is chosen by the command rather than by model judgement |
-| `~/.claude/workflows/` | Dynamic workflows the harness discovers by name — currently `code-review-pinned.js`. Unlike the other directories this one is **shared ground**: it is a general Claude Code location you may already use, so only files carrying the `claude-infra-owned` marker on line 1 are ever overwritten, and anything else is left untouched with a warning |
-| `~/.claude/scripts/` | Executables the doctrine tells a session to run — currently `landed.sh`, the check that decides whether a worktree is safe to remove. Hooks are what the harness runs for you; these are what you run |
-| `~/.claude/rules/claude-infra-delegation.md` | The short always-loaded doctrine. Installer-owned and overwritten every run; auto-loaded at user scope, so it needs no entry in `CLAUDE.md` |
+| `~/.claude/hooks/after-compaction.mjs` | After a compaction, points the seat at its handoff and its role's charter |
+| `~/.claude/workflows/` | Dynamic workflows the harness discovers by name, currently `code-review-pinned.js`. **Shared ground:** only files carrying the `agent-kit-owned` marker on line 1 (or the older `claude-infra-owned`) are ever overwritten |
 | `~/.claude/settings.json` | Hook wiring, merged into whatever is already there |
 
 ---
@@ -316,7 +348,7 @@ reported as drift. `settings.json` is merged, so unrelated hooks survive. Files 
 upstream are retired downstream. `.gitignore` is reported on but never edited: if
 `.claude/*` is ignored, it needs `!.claude/agents/`, `!.claude/hooks/`,
 `!.claude/commands/`, `!.claude/scripts/`, `!.claude/workflows/`, and
-`!.claude/.claude-infra-version`.
+`!.claude/.agent-kit-version`.
 
 **Your own workflows are safe.** Every copy loop is source-driven — it walks *this*
 repo's files, so a workflow with no counterpart here is never visited and never
@@ -336,7 +368,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-125 checks: both guard behavior matrices, every agent pinning both axes, install and
+126 checks: both guard behavior matrices, every agent pinning both axes, install and
 doctrine propagation including idempotency and the migration from older layouts,
 `setup-prompt.md` matching a fresh generation, the shipped workflow parsing and not
 shadowing the built-in `code-review`, and `sync-repo.sh` against a downstream that

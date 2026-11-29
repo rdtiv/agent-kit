@@ -1,6 +1,6 @@
 # Claude Code delegation infrastructure — machine setup prompt
 
-> **Canonical source is the `claude-infra` repo** (your claude-infra clone):
+> **Canonical source is the `agent-kit` repo** (your agent-kit clone):
 > `git clone` + `./install.sh` is the preferred install. This file is the
 > no-git fallback — paste it into a Claude Code session on the target machine
 > and say *"execute this"*. Everything needed is inline. Safe to re-run;
@@ -33,7 +33,7 @@ working-tree-destroying git outside a worktree or scratch path.
    `~/.claude/rules/agent-kit-coordination.md`, overwriting it wholesale if
    it already exists — `~/.claude/rules/*.md` is auto-loaded by Claude Code
    at user scope, so this file needs no entry in `CLAUDE.md`. This file is
-   OWNED by claude-infra: always overwrite it completely, and never write the
+   OWNED by agent-kit: always overwrite it completely, and never write the
    doctrine into `~/.claude/CLAUDE.md`. If an existing `~/.claude/CLAUDE.md`
    still has a legacy `## Delegation & session modes` section from an older
    install, that section is now a stale second copy — point it out and leave

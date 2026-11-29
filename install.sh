@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Marker claiming a workflow file as installer-owned. See the workflows/ block below.
-WF_MARKER="^// claude-infra-owned"
+WF_MARKER="^// (agent-kit|claude-infra)-owned"   # the old name still counts, so files installed before the rename are updated
 
 mkdir -p "$HOME/.claude/agents" "$HOME/.claude/hooks" "$HOME/.claude/commands" \
          "$HOME/.claude/rules" "$HOME/.claude/scripts" "$HOME/.claude/workflows" \
@@ -34,9 +34,9 @@ for f in "$DIR"/workflows/*.js; do
   [ -f "$f" ] || continue
   name="$(basename "$f")"
   dest="$HOME/.claude/workflows/$name"
-  if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -q "$WF_MARKER"; then
-    echo "  ! $name already exists in ~/.claude/workflows and is not claude-infra-owned"
-    echo "    — left untouched. Delete it to accept the claude-infra version."
+  if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -Eq "$WF_MARKER"; then
+    echo "  ! $name already exists in ~/.claude/workflows and is not agent-kit-owned"
+    echo "    — left untouched. Delete it to accept the agent-kit version."
     continue
   fi
   cp "$f" "$dest"
@@ -63,8 +63,8 @@ while IFS= read -r rel; do
   if [ -f "$target" ]; then
     case "$rel" in
       workflows/*)
-        if ! head -n 1 "$target" | grep -q "$WF_MARKER"; then
-          echo "  ! .claude/$rel is listed for retirement but is not claude-infra-owned"
+        if ! head -n 1 "$target" | grep -Eq "$WF_MARKER"; then
+          echo "  ! .claude/$rel is listed for retirement but is not agent-kit-owned"
           echo "    — left untouched. Delete it yourself if you no longer want it."
           continue
         fi
@@ -117,7 +117,7 @@ node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settin
 # Behavior is verified by the suite, against the source tree. Skipped when the
 # suite is what invoked us — verify.sh runs install.sh against scratch HOMEs, and
 # without this guard that would recurse.
-if [ -z "${CLAUDE_INFRA_SKIP_VERIFY:-}" ]; then
+if [ -z "${AGENT_KIT_SKIP_VERIFY:-}" ]; then
   echo
   bash "$DIR/verify.sh"
 fi

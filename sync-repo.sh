@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Push claude-infra's canonical hooks/agents/settings/commands into a downstream
+# Push agent-kit's canonical hooks/agents/settings/commands into a downstream
 # repo's .claude/ directory, without destroying repo-owned customizations.
 #
-# Governing decision: frontmatter (model:/effort:) is claude-infra-owned and
+# Governing decision: frontmatter (model:/effort:) is agent-kit-owned and
 # gets patched in place. Agent BODIES are repo-owned and are NEVER written —
 # only reported on. Hooks are pure mechanism and are overwritten verbatim.
 #
@@ -23,7 +23,7 @@ set -euo pipefail
 CI_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ---------------------------------------------------------------------------
-# --scan mode: find claude-infra installs under a directory tree.
+# --scan mode: find agent-kit installs under a directory tree.
 # ---------------------------------------------------------------------------
 if [ "${1:-}" = "--scan" ]; then
   SCAN_DIR="${2:-}"
@@ -35,14 +35,15 @@ if [ "${1:-}" = "--scan" ]; then
     echo "error: scan dir does not exist: $SCAN_DIR" >&2
     exit 1
   fi
-  echo "=== scanning $SCAN_DIR for claude-infra installs ==="
+  echo "=== scanning $SCAN_DIR for agent-kit installs ==="
   found=0
   while IFS= read -r -d '' guard; do
     found=1
     repo_claude_hooks="$(dirname "$guard")"     # .../.claude/hooks
     repo_claude="$(dirname "$repo_claude_hooks")"  # .../.claude
     repo="$(dirname "$repo_claude")"                # repo root
-    version_file="$repo_claude/.claude-infra-version"
+    version_file="$repo_claude/.agent-kit-version"
+    [ -f "$version_file" ] || version_file="$repo_claude/.claude-infra-version"   # stamped before the rename
     if [ -f "$version_file" ]; then
       stamp="$(tr '\n' ' ' < "$version_file" | sed 's/ *$//')"
       echo "  $repo  —  $stamp"
@@ -134,8 +135,8 @@ TARGET_COMMANDS="$TARGET_CLAUDE/commands"
 TARGET_SCRIPTS="$TARGET_CLAUDE/scripts"
 TARGET_WORKFLOWS="$TARGET_CLAUDE/workflows"
 
-# Marker claiming a workflow file as claude-infra-owned. See the workflows/ block.
-WF_MARKER="^// claude-infra-owned"
+# Marker claiming a workflow file as agent-kit-owned. See the workflows/ block.
+WF_MARKER="^// (agent-kit|claude-infra)-owned"   # the old name still counts, so files installed before the rename are updated
 
 WRITTEN=()
 SKIPPED=()
@@ -154,7 +155,7 @@ trap cleanup_tmp EXIT
 # used to install and no longer does.
 #
 # It is NOT "delete anything downstream I don't recognise." That deletes repo-OWNED
-# artifacts: a repo's own hook, its own slash commands. Absence from claude-infra is
+# artifacts: a repo's own hook, its own slash commands. Absence from agent-kit is
 # not evidence of retirement, and where .claude/ is gitignored the deletion is
 # unrecoverable. Only paths named in the manifest are removed.
 retired_paths() { # $1 = subdir filter ("hooks" | "commands" | "scripts" | "workflows")
@@ -180,9 +181,9 @@ retire_from() { # $1 = subdir ("hooks" | "commands" | "scripts" | "workflows")
     # copy loop protects gets removed the moment a workflows/ entry is listed.
     case "$rel" in
       workflows/*)
-        if ! head -n 1 "$dest" | grep -q "$WF_MARKER"; then
-          echo "  $(basename "$rel"): listed for retirement but NOT claude-infra-owned — left untouched"
-          WARNINGS+=("$rel is listed in settings/retired.md but the downstream file lacks a claude-infra-owned marker comment on line 1; left untouched — delete it yourself if it is unwanted")
+        if ! head -n 1 "$dest" | grep -Eq "$WF_MARKER"; then
+          echo "  $(basename "$rel"): listed for retirement but NOT agent-kit-owned — left untouched"
+          WARNINGS+=("$rel is listed in settings/retired.md but the downstream file lacks a agent-kit-owned marker comment on line 1; left untouched — delete it yourself if it is unwanted")
           continue
         fi
         ;;
@@ -236,7 +237,7 @@ echo
 # These are executables the doctrine tells a session to RUN (hooks are what the
 # harness runs on its behalf). They must travel with the doctrine that references
 # them: the charters point at landed.sh, and a cloud session in a synced
-# repo has no claude-infra checkout to fall back on — without this the reference
+# repo has no agent-kit checkout to fall back on — without this the reference
 # dangles. Root-level scripts were outside every sync path until this existed.
 # ---------------------------------------------------------------------------
 echo "--- scripts ---"
@@ -259,7 +260,7 @@ if [ -d "$CI_DIR/scripts" ]; then
   done
   retire_from "scripts"
 else
-  echo "  (none in claude-infra)"
+  echo "  (none in agent-kit)"
 fi
 echo
 
@@ -290,9 +291,9 @@ if [ -d "$CI_DIR/workflows" ]; then
       echo "  $name: already up to date"
       continue
     fi
-    if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -q "$WF_MARKER"; then
-      echo "  $name: exists downstream and is NOT claude-infra-owned — left untouched"
-      WARNINGS+=("workflows/$name exists downstream without a claude-infra-owned marker comment on line 1; left untouched — delete it to accept the claude-infra version")
+    if [ -f "$dest" ] && ! head -n 1 "$dest" | grep -Eq "$WF_MARKER"; then
+      echo "  $name: exists downstream and is NOT agent-kit-owned — left untouched"
+      WARNINGS+=("workflows/$name exists downstream without a agent-kit-owned marker comment on line 1; left untouched — delete it to accept the agent-kit version")
       continue
     fi
     [ -f "$dest" ] && echo "  $name: updated (was stale)" || echo "  $name: created"
@@ -304,7 +305,7 @@ if [ -d "$CI_DIR/workflows" ]; then
   done
   retire_from "workflows"
 else
-  echo "  (none in claude-infra)"
+  echo "  (none in agent-kit)"
 fi
 echo
 
@@ -370,7 +371,7 @@ for (const name of canonicalNames) {
   const targetPath = join(targetDir, `${name}.md`);
 
   if (!existsSync(targetPath)) {
-    console.log(`[agent:${name}] MISSING downstream (present in claude-infra only)`);
+    console.log(`[agent:${name}] MISSING downstream (present in agent-kit only)`);
     continue;
   }
 
@@ -454,7 +455,7 @@ for (const name of canonicalNames) {
 
 for (const name of downstreamNames) {
   if (!canonicalNames.includes(name)) {
-    console.log(`[agent:${name}] EXTRA downstream (not present in claude-infra)`);
+    console.log(`[agent:${name}] EXTRA downstream (not present in agent-kit)`);
   }
 }
 NODE_AGENTS_EOF
@@ -532,12 +533,12 @@ echo "--- .gitignore ---"
 GITIGNORE="$REPO/.gitignore"
 if [ -f "$GITIGNORE" ] && grep -qE '^\.claude/\*[[:space:]]*$' "$GITIGNORE"; then
   missing=()
-  # .claude-infra-version belongs in this list: a blanket .claude/* sweeps the
+  # .agent-kit-version belongs in this list: a blanket .claude/* sweeps the
   # provenance stamp up too, so it gets written but never tracked — every fresh
   # clone then reports "unstamped" and --scan quietly lies about what is deployed.
   for pat in '!.claude/agents/' '!.claude/hooks/' '!.claude/commands/' \
              '!.claude/scripts/' '!.claude/workflows/' \
-             '!.claude/.claude-infra-version'; do
+             '!.claude/.agent-kit-version'; do
     grep -qF "$pat" "$GITIGNORE" || missing+=("$pat")
   done
   if [ "${#missing[@]}" -gt 0 ]; then
@@ -558,12 +559,12 @@ echo "--- provenance ---"
 SHA="$(git -C "$CI_DIR" rev-parse HEAD)"
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "  would write .claude-infra-version: $SHA @ $TS"
+  echo "  would write .agent-kit-version: $SHA @ $TS"
 else
   mkdir -p "$TARGET_CLAUDE"
-  printf '%s\n%s\n' "$SHA" "$TS" > "$TARGET_CLAUDE/.claude-infra-version"
-  echo "  wrote .claude-infra-version: $SHA @ $TS"
-  WRITTEN+=(".claude-infra-version")
+  printf '%s\n%s\n' "$SHA" "$TS" > "$TARGET_CLAUDE/.agent-kit-version"
+  echo "  wrote .agent-kit-version: $SHA @ $TS"
+  WRITTEN+=(".agent-kit-version")
 fi
 echo
 

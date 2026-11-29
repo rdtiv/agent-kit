@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-infra regression suite.
+# agent-kit regression suite.
 #
 # Run directly (`./verify.sh`) or via ./install.sh, which calls it after copying.
 # Everything runs against scratch copies — this suite never writes to $HOME, to
@@ -233,9 +233,9 @@ catch(e){ console.error(e.message); process.exit(1) }
   for f in "$DIR"/workflows/*.js; do
     [ -f "$f" ] || continue
     n=$(basename "$f")
-    head -n 1 "$f" | grep -q "^// claude-infra-owned" \
-      && ok "$n carries the claude-infra-owned marker on line 1" \
-      || bad "$n missing the claude-infra-owned marker on line 1 — sync/install would never update it"
+    head -n 1 "$f" | grep -q "^// agent-kit-owned" \
+      && ok "$n carries the agent-kit-owned marker on line 1" \
+      || bad "$n missing the agent-kit-owned marker on line 1 — sync/install would never update it"
   done
 
   # Regression guard: naming this workflow "code-review" would shadow the
@@ -326,7 +326,7 @@ rm -rf "$REPO/.git" "$REPO/.claude"
 RULE_SRC="$REPO/settings/coordination-rule.md"
 
 H1="$SCRATCH/home1"; mkdir -p "$H1"
-if CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
+if AGENT_KIT_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
 else bad "fresh install failed: $(tail -3 "$SCRATCH/i1.log")"; fi
 [ -d "$H1/.claude/rules" ] && ok "rules/ created" || bad "rules/ not created"
 diff -q "$RULE_SRC" "$H1/.claude/rules/agent-kit-coordination.md" >/dev/null 2>&1 \
@@ -349,26 +349,26 @@ cat > "$H2/.claude/CLAUDE.md" <<'LEGACY'
 - Use ruff for linting and formatting
 LEGACY
 before=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
 after=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after" ] && ok "legacy CLAUDE.md byte-identical" || bad "legacy CLAUDE.md was modified"
 grep -q "Always use uv" "$H2/.claude/CLAUDE.md" && ok "operator preferences survived" || bad "operator preferences lost"
 grep -qi "legacy" "$SCRATCH/i2.log" && ok "legacy warning fired" || bad "legacy warning missing"
 
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
 after2=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after2" ] && ok "second run still byte-identical" || bad "second run modified CLAUDE.md"
 
 # The regression the rules-file move exists to fix.
 printf '\n- SENTINEL BULLET\n' >> "$RULE_SRC"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
 grep -q "SENTINEL BULLET" "$H2/.claude/rules/agent-kit-coordination.md" \
   && ok "an edited rule file reaches an installed machine" \
   || bad "edit did NOT propagate — the bug this replaced"
 
 H3="$SCRATCH/home3"; mkdir -p "$H3/.claude"
 printf '# Global Preferences\n\n- Always use uv\n' > "$H3/.claude/CLAUDE.md"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
 grep -qi "legacy" "$SCRATCH/i5.log" && bad "spurious legacy warning" || ok "no spurious legacy warning"
 
 # ---------------------------------------------------------------------------
@@ -434,7 +434,7 @@ cat > "$H4/.claude/settings.json" <<'JSON'
   }
 }
 JSON
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
 [ -f "$H4/.claude/hooks/session-protocol.sh" ] && bad "install.sh left session-protocol.sh in place" \
   || ok "install.sh removed retired session-protocol.sh"
 [ -f "$H4/.claude/hooks/agent-model-guard.mjs" ] && bad "install.sh left the retired agent-model-guard.mjs in place" \
@@ -450,7 +450,7 @@ grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json sti
 # regression in one path would hide behind the other passing.
 section "install.sh does not clobber an operator's own workflow (scratch HOME)"
 H5="$SCRATCH/home5"; mkdir -p "$H5"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
 [ -f "$H5/.claude/workflows/code-review-pinned.js" ] \
   && ok "install.sh delivered workflows/code-review-pinned.js to ~/.claude" \
   || bad "install.sh did not deliver the workflow to ~/.claude"
@@ -458,30 +458,37 @@ CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log"
 printf '// hand-written by the operator, not ours\nexports.meta={name:"mine"}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/home5-seed.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
 cmp -s "$SCRATCH/home5-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh left an unmarked same-named workflow untouched" \
   || bad "install.sh overwrote an operator-owned workflow merely because the name collided"
-grep -q 'not claude-infra-owned' "$SCRATCH/i8.log" \
+grep -q 'not agent-kit-owned' "$SCRATCH/i8.log" \
   && ok "install.sh warns about the unmarked collision" \
   || bad "install.sh overwrote or skipped silently — no collision warning"
+# A workflow installed before the rename carries the old marker; it is still ours.
+printf '// claude-infra-owned — installed by claude-infra\nexports.meta={name:"old"}\n' \
+  > "$H5/.claude/workflows/code-review-pinned.js"
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8b.log" 2>&1
+cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
+  && ok "install.sh updates a workflow carrying the pre-rename marker" \
+  || bad "install.sh left a pre-rename workflow stale"
 # The marker test is ANCHORED, not a substring search. A downstream first line that
 # merely mentions the marker — including one that explicitly disclaims it — must not
 # claim ownership, or the negation would authorise the overwrite it is warning about.
-printf '// forked from a claude-infra-owned base, do not sync\nmodule.exports=()=>{}\n' \
+printf '// forked from a agent-kit-owned base, do not sync\nmodule.exports=()=>{}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/negation-seed.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
 cmp -s "$SCRATCH/negation-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "a first line that merely mentions the marker does not claim ownership" \
   || bad "substring match on the marker — a file disclaiming ownership was overwritten"
 # The other direction: a marked file must still be refreshed, or ours freezes.
 cp "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js"
 printf '\n// stale tail\n' >> "$H5/.claude/workflows/code-review-pinned.js"
-CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
 cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh refreshed a stale marked workflow" \
-  || bad "install.sh left a marked (claude-infra-owned) workflow stale"
+  || bad "install.sh left a marked (agent-kit-owned) workflow stale"
 
 # ---------------------------------------------------------------------------
 # Ownership must govern DELETION, not only writing. This was a real data-loss bug:
@@ -502,13 +509,13 @@ else
   H6="$SCRATCH/home6"; mkdir -p "$H6/.claude/workflows"
   printf '// operator-owned, no marker\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
   cp "$H6/.claude/workflows/code-review-pinned.js" "$SCRATCH/ret-seed.js"
-  CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
+  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
   cmp -s "$SCRATCH/ret-seed.js" "$H6/.claude/workflows/code-review-pinned.js" \
     && ok "install.sh did not retire an unmarked operator-owned workflow" \
     || bad "install.sh DELETED an unmarked operator-owned workflow named in the manifest"
   # and a marked one at the same path must still be retired
-  printf '// claude-infra-owned — installed by claude-infra\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
-  CLAUDE_INFRA_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
+  printf '// agent-kit-owned — installed by agent-kit\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
+  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
   [ -f "$H6/.claude/workflows/code-review-pinned.js" ] \
     && bad "install.sh failed to retire a MARKED workflow listed in the manifest" \
     || ok "install.sh retired a marked workflow listed in the manifest"
@@ -537,7 +544,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # Retirement candidates: named in settings/retired.md.
   printf '# orchestrate (retired)\n' > "$DOWN/.claude/commands/orchestrate.md"
   printf '#!/usr/bin/env bash\necho legacy-banner\n' > "$DOWN/.claude/hooks/session-protocol.sh"
-  # Repo-OWNED artifacts claude-infra knows nothing about. These must SURVIVE.
+  # Repo-OWNED artifacts agent-kit knows nothing about. These must SURVIVE.
   # An earlier revision retired anything without an upstream counterpart, which
   # deleted exactly these — unrecoverable where .claude/ is gitignored.
   printf '#!/usr/bin/env bash\necho repo-owned\n' > "$DOWN/.claude/hooks/vercel-env-pull.sh"
@@ -606,20 +613,20 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # Match the refusal text, not just the filename — the filename also appears on a
   # routine "created"/"updated" line, so grepping for it alone would pass even if
   # the guard never fired and the file had simply been overwritten.
-  grep -q 'NOT claude-infra-owned' "$SCRATCH/sync.log" \
-    && ok "sync warns that the colliding workflow is not claude-infra-owned" \
+  grep -q 'NOT agent-kit-owned' "$SCRATCH/sync.log" \
+    && ok "sync warns that the colliding workflow is not agent-kit-owned" \
     || bad "sync did not warn about the unmarked code-review-pinned.js collision"
 
-  # The other direction: a MARKED file (claude-infra-owned) must still be
+  # The other direction: a MARKED file (agent-kit-owned) must still be
   # updated. A guard that never writes is as broken as one that always writes.
-  printf '// claude-infra-owned — installed by claude-infra\nexports.meta = { name: "stale-marked-version" };\n' \
+  printf '// agent-kit-owned — installed by agent-kit\nexports.meta = { name: "stale-marked-version" };\n' \
     > "$DOWN/.claude/workflows/code-review-pinned.js"
   bash "$DIR/sync-repo.sh" "$DOWN" > "$SCRATCH/sync2.log" 2>&1
   cmp -s "$DIR/workflows/code-review-pinned.js" "$DOWN/.claude/workflows/code-review-pinned.js" \
-    && ok "marked code-review-pinned.js WAS overwritten with the claude-infra version" \
-    || bad "sync-repo left a marked (claude-infra-owned) workflow file stale"
+    && ok "marked code-review-pinned.js WAS overwritten with the agent-kit version" \
+    || bad "sync-repo left a marked (agent-kit-owned) workflow file stale"
   # The sync must have run to completion, not died partway on the subdir.
-  [ -f "$DOWN/.claude/.claude-infra-version" ] \
+  [ -f "$DOWN/.claude/.agent-kit-version" ] \
     && ok "sync ran to completion (provenance stamp written)" \
     || bad "sync aborted before the provenance stamp — later steps never ran"
   grep -q 'session-protocol' "$DOWN/.claude/settings.json" && bad "downstream settings.json still references session-protocol" \
@@ -648,11 +655,11 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     && ok "downstream settings.json parses" || bad "downstream settings.json broken"
   grep -q 'vercel-env-pull' "$DOWN/.claude/settings.json" \
     && ok "pre-existing UserPromptSubmit hook preserved" || bad "pre-existing hook clobbered"
-  [ -f "$DOWN/.claude/.claude-infra-version" ] && ok "provenance stamp written" \
+  [ -f "$DOWN/.claude/.agent-kit-version" ] && ok "provenance stamp written" \
     || bad "no provenance stamp"
 
   # The executables the doctrine tells a session to run must travel with it. A
-  # cloud session in a synced repo has no claude-infra checkout to fall back on.
+  # cloud session in a synced repo has no agent-kit checkout to fall back on.
   if [ -x "$DOWN/.claude/scripts/landed.sh" ]; then
     ok "sync-repo delivered scripts/landed.sh, executable"
   else
@@ -685,7 +692,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   # or it is written and never tracked.
   printf '.claude/*\n!.claude/agents/\n!.claude/hooks/\n!.claude/commands/\n' > "$DOWN/.gitignore"
   bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gi.log" 2>&1
-  grep -q 'claude-infra-version' "$SCRATCH/gi.log" \
+  grep -q 'agent-kit-version' "$SCRATCH/gi.log" \
     && ok ".gitignore check flags the missing provenance-stamp whitelist" \
     || bad ".gitignore check ignores the provenance stamp (it would go untracked)"
 else
