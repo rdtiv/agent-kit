@@ -333,8 +333,10 @@ got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"none","cwd":"'"$SCRA
 section "board check-in"
 BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" 2>&1)
 printf '%s' "$BO" | grep -q 'checkin' && ok "board.py prints its usage" || bad "board.py usage missing: $BO"
-BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --dry-run 2>&1); rc=$?
+BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1); rc=$?
 [ $rc -eq 0 ] && ok "board.py never fails a seat's start (exit 0)" || bad "board.py exited $rc"
+printf '%s' "$BO" | grep -q 'channels create .*/status' && printf '%s' "$BO" | grep -q 'post .*checked in.*--as proj-cos' \
+  && ok "check-in makes the channel, then posts as the seat" || bad "check-in dry run: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"

@@ -11,13 +11,13 @@ You run the review on every code PR before it merges, and you see its findings a
 ## Job
 
 - Review from your own checkout, kept current with `git fetch`. Never enter a builder's worktree; the PR number is all you need.
-- Run one fresh process per PR:
+- Run one fresh process per PR, **in the background**, so this seat keeps answering while it runs (a review takes minutes):
 
   ```
-  claude -p --model opus --effort high "/code-review high --comment <PR>"
+  claude -p --model opus --effort high "/code-review high --comment <PR>" > <scratch>/review-<PR>.json
   ```
 
-  Several can run at once, or one after another. Always name the effort, because the command otherwise reuses the last level typed. Use `xhigh` for risky changes: migrations, auth, money, deletions.
+  Start it with the shell tool's background option, and read the file when it reports done. Several can run at once. Always name the effort, because the command otherwise reuses the last level typed. Use `xhigh` for risky changes: migrations, auth, money, deletions.
 - Read the findings. Each real one goes to the builder on the PR. Re-run on the new head after a fix.
 - Tell cos: "PR #n reviewed: k findings, all answered", or what remains.
 - A docs-only PR is the docs seat's.

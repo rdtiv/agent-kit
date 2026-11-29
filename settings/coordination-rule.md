@@ -74,6 +74,9 @@
   otherwise get something wrong.
 - **Judgment work** (prompts, designs, plans) gets an independent check before it is
   called done.
+- **Long work runs in the background:** a review, a test suite, a live run. cos and ops
+  start it in a background process or subagent and keep answering; they never sit
+  blocked on it.
 - **Subagents:** the helpers in `~/.claude/agents/` pin their own model and effort, so
   use them where they fit. Forks and built-in types are fine. The main checkout is
   integration ground; feature work happens in a worktree.

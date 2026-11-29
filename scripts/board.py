@@ -14,7 +14,13 @@ seat: every command exits 0 and prints what went wrong.
 Usage: uv run python ~/.claude/scripts/board.py checkin
        uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"
        uv run python ~/.claude/scripts/board.py checkout ["<line>"]
-Options: --channel <path> (default <repo>/status), --dry-run (print, run nothing)
+Options: --channel <path> (default <repo>/status), --seat <name> (default: this session's
+seat), --dry-run (print, run nothing)
+
+CLI behaviour relied on, from the Vercel CLI 68.0.0 docs (vercel.com/docs/board/cli-reference)
+and a live test, both 2026-11-29: `channels create` leaves an existing channel as it is;
+`post <message-id>` replies in that message's thread; `post --json` returns
+{"message": {"id": ...}}; `label <id> k=v --as <profile>` changes a message the profile wrote.
 """
 
 from __future__ import annotations
@@ -48,7 +54,10 @@ def vercel(args: list[str], dry: bool) -> tuple[int, str]:
         return 0, "{}"
     if not shutil.which("vercel"):
         return 127, "the vercel CLI is not installed"
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return 124, "the vercel CLI did not answer within 30 s"
     return r.returncode, (r.stdout or r.stderr).strip()
 
 
@@ -63,11 +72,32 @@ def thread_file(project: str, seat: str) -> Path:
     return HANDOFFS / project / "board" / f"{seat}.json"
 
 
+def read_thread(tf: Path) -> dict:
+    try:
+        known = json.loads(tf.read_text())
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
+def message_id(out: str) -> str | None:
+    try:
+        msg = json.loads(out).get("message")
+    except (ValueError, AttributeError):
+        return None
+    return msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), str) else None
+
+
 def main() -> None:
     argv = sys.argv[1:]
     dry = "--dry-run" in argv
     argv = [a for a in argv if a != "--dry-run"]
     channel = None
+    seat_override = None
+    if "--seat" in argv:
+        i = argv.index("--seat")
+        seat_override = argv[i + 1] if i + 1 < len(argv) else None
+        del argv[i:i + 2]
     if "--channel" in argv:
         i = argv.index("--channel")
         channel = argv[i + 1] if i + 1 < len(argv) else None
@@ -79,7 +109,7 @@ def main() -> None:
     rec = session_record() or {}
     cwd = rec.get("cwd") or os.getcwd()
     project = project_name(cwd)
-    seat = seat_name(rec, project) if rec else None
+    seat = seat_override or (seat_name(rec, project) if rec else None)
     if not seat:
         print("board: this session has no seat name, so it does not check in. Run /rename <seat> first.")
         return
@@ -93,27 +123,28 @@ def main() -> None:
         role = role_of(rec) or "session"
         rc, out = vercel(["channels", "create", channel], dry)
         if rc != 0:
-            print(f"board: could not make or find {channel}: {out[:300]}")
-            return
+            print(f"board: could not make {channel} ({out[:200]}); trying the post anyway")
+        old = read_thread(tf).get("thread")
+        if old:  # a thread left open by an earlier start (a crash, a /clear without checkout)
+            set_root_state(old, seat, "off", dry)
         rc, out = vercel(["post", channel, f"[{seat}] checked in · {role} · {stamp}",
                           "--as", seat, "--label", "state=working", "--label", f"seat={seat}", "--json"], dry)
         if rc != 0:
             print(f"board: check-in failed: {out[:300]}")
             return
-        try:
-            msg_id = json.loads(out).get("message", {}).get("id")
-        except ValueError:
-            msg_id = None
+        msg_id = message_id(out)
         if msg_id and not dry:
             tf.parent.mkdir(parents=True, exist_ok=True)
             tf.write_text(json.dumps({"channel": channel, "thread": msg_id, "at": stamp}) + "\n")
+        elif not dry:
+            print("board: the check-in posted, but its id was not in the CLI's answer; status posts will start new threads")
         print(f"board: {seat} checked in on {channel}")
         rc, out = vercel(["read", channel, "--limit", "8"], dry)
         if rc == 0 and out:
             print(out)
         return
 
-    known = json.loads(tf.read_text()) if tf.exists() else {}
+    known = read_thread(tf)
     target = known.get("thread") or channel
     if argv[0] == "status":
         state = argv[1] if len(argv) > 1 else ""
