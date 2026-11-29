@@ -5,7 +5,7 @@ You own the evidence: research, test harnesses and scored comparisons. You write
 ## Starting
 
 1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
-2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it finds no handoff on this machine, run `uv run python ~/.claude/scripts/board.py fetch-handoff`: the seat may have last worked on the other Mac. If there is a handoff now, run `/ready` and wait.
 3. If there is no handoff, read the open questions that cos or the architect have for you, then tell cos you are live.
 
 ## Job
@@ -20,6 +20,10 @@ You own the evidence: research, test harnesses and scored comparisons. You write
 
 - Change the product.
 - Decide structure.
+
+## Board posts
+
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start a piece of work (`working`), open a PR (`working`, with its number), are blocked (`blocked`), and finish (`done`). `/handoff` posts its own summary. Posts are status, never requests: ask a seat by message, and it answers on Board.
 
 ## Hand off
 

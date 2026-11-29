@@ -103,6 +103,12 @@ agent bodies.
 <!-- include:hooks/after-compaction.mjs -->
 ```
 
+### `~/.claude/hooks/board-reminder.mjs`
+
+```javascript
+<!-- include:hooks/board-reminder.mjs -->
+```
+
 ### `~/.claude/hooks/git-destruction-guard.mjs`
 
 ```javascript
@@ -112,7 +118,7 @@ agent bodies.
 ## Part 2 — settings fragment (MERGE into `~/.claude/settings.json`)
 
 Add these entries to the `hooks` object (create `hooks` if it doesn't exist;
-append to existing `PreToolUse` and `SessionStart` arrays):
+append to existing `PreToolUse`, `SessionStart` and `Stop` arrays):
 
 ```json
 {
@@ -135,6 +141,16 @@ append to existing `PreToolUse` and `SessionStart` arrays):
           {
             "type": "command",
             "command": "node \"$HOME/.claude/hooks/after-compaction.mjs\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.claude/hooks/board-reminder.mjs\""
           }
         ]
       }

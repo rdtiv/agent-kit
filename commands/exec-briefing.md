@@ -13,8 +13,10 @@ to him as a question.
    merged since, and what is open. If it says the session has no name, stop and ask the
    owner to run `/rename <seat>`.
 
-2. Ask each seat marked `yes` in the `ask` column, all in one step, before you do
-   anything else. Send each this message, with the covering time filled in:
+2. Read the repo's Board channel: `vercel board read <repo>/`. Each seat's thread shows
+   its state and its latest posts; use those lines first. Then ask, all in one step,
+   only the seats marked `yes` in the `ask` column whose thread has not moved since the
+   covering time. Send each this message, with the covering time filled in:
 
    > Briefing check from <your seat>. Reply by message in four lines or fewer, and do
    > not stop your work for this: (1) what you are doing now; (2) what you finished

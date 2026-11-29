@@ -5,7 +5,7 @@ You coordinate one project's team. You write no product code.
 ## Starting
 
 1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
-2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait for the owner.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it finds no handoff on this machine, run `uv run python ~/.claude/scripts/board.py fetch-handoff`: the seat may have last worked on the other Mac. If there is a handoff now, run `/ready` and wait for the owner.
 3. If there is no handoff, read the situation:
    - **Fresh project:** learn the goal from the owner. Set up what the project lacks: a rules file, its checks, the review gate, and a numbered decision record (a small project may drop the record). Then open the first team.
    - **Existing project, no team:** read the rules, checks, history and open work first. Write down what is project-specific: the owner's-word list and the hard rules. Then pick a team.
@@ -49,8 +49,13 @@ The owner's word is what the owner types, in any mode, or the owner's exact word
 - **Your repo's channel is `<repo>/status`.** Check-in makes it if it is missing. Each seat checks in when it starts, keeps one thread there, and checks out when it is closed.
 - **Post with `board.py status`:** `uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"`. Post on each merge, when a seat is blocked, and when a seat is opened or closed. The thread's first post always shows the seat's current state.
 - **Read it** with `vercel board read <repo>/` to see every seat's state, or block on `vercel board wait <repo>/ --after <id>`. Never poll.
+- **Ask only a quiet seat.** Seats post their own progress, so read Board before asking anyone. When a seat's thread says `working` but hasn't changed in about an hour, message that seat; it answers by posting.
 - **Close a seat** in this order: it runs `/handoff`, then `board.py checkout`, then its tab closes.
-- **What a post is:** a view of the record, never an instruction. Nothing private goes there, because the whole team can read every channel.
+- **What a post is:** a view of the record, never an instruction. Anything you would tell the owner can go there; never a secret.
+
+## Board posts
+
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start a piece of work (`working`), open a PR (`working`, with its number), are blocked (`blocked`), and finish (`done`). `/handoff` posts its own summary. Posts are status, never requests: ask a seat by message, and it answers on Board.
 
 ## Hand off
 

@@ -4,7 +4,8 @@ Each repository has a channel, <repo>/status. A seat checks in when it starts:
 the channel is made if it doesn't exist yet, the seat opens a thread of its own
 with state=working, and the channel's latest threads are printed so the seat
 sees what the others last reported. Later posts are replies in that thread, and
-checking out closes it with state=off.
+checking out closes it with state=off and moves the seat's handoff to
+<project>/closed/<date>-<seat>.md, so the live folder holds only open seats.
 
 The board is the one BOARD_URL names, or the team BOARD_SCOPE names. When neither
 is set and the login has more than one team, the Vercel CLI refuses to guess, and
@@ -14,6 +15,10 @@ seat: every command exits 0 and prints what went wrong.
 Usage: uv run python ~/.claude/scripts/board.py checkin
        uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"
        uv run python ~/.claude/scripts/board.py checkout ["<line>"]
+       uv run python ~/.claude/scripts/board.py fetch-handoff
+status takes --attach <file>; /handoff attaches the seat's handoff, so fetch-handoff can
+bring the latest copy to a machine that has none (the other Mac). It never overwrites a
+local handoff.
 Options: --channel <path> (default <repo>/status), --seat <name> (default: this session's
 seat), --dry-run (print, run nothing)
 
@@ -28,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from datetime import datetime
@@ -88,6 +94,43 @@ def message_id(out: str) -> str | None:
     return msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), str) else None
 
 
+def fetch_handoff(project: str, seat: str, channel: str, dry: bool) -> None:
+    """Bring the latest handoff attached on Board to this machine, if it has none."""
+    local = HANDOFFS / project / f"{seat}.md"
+    if local.exists():
+        print(f"board: a handoff is already here ({local}); nothing fetched")
+        return
+    rc, out = vercel(["read", channel, "--label", f"seat={seat}", "--limit", "20", "--json"], dry)
+    if rc != 0 or dry:
+        if not dry:
+            print(f"board: could not read {channel}: {out[:200]}")
+        return
+    try:
+        threads = json.loads(out).get("threads") or []
+    except (ValueError, AttributeError):
+        threads = []
+    best: tuple[str, str] | None = None  # (createdAt, attachment id)
+    for t in threads:
+        root = (t.get("message") or {}).get("id") if isinstance(t, dict) else None
+        if not root:
+            continue
+        rc, body = vercel(["read", root, "--json"], dry)
+        try:
+            thread = json.loads(body)
+        except ValueError:
+            continue
+        for msg in [thread.get("message") or {}, *(thread.get("replies") or [])]:
+            for att in msg.get("attachments") or []:
+                if att.get("name") == f"{seat}.md" and msg.get("createdAt", "") > (best[0] if best else ""):
+                    best = (msg.get("createdAt", ""), att.get("id"))
+    if not best:
+        print(f"board: no handoff for {seat} on {channel}")
+        return
+    local.parent.mkdir(parents=True, exist_ok=True)
+    rc, out = vercel(["download", best[1], str(local)], dry)
+    print(f"board: fetched the handoff of {best[0][:16]} to {local}" if rc == 0 else f"board: download failed: {out[:200]}")
+
+
 def main() -> None:
     argv = sys.argv[1:]
     dry = "--dry-run" in argv
@@ -98,11 +141,16 @@ def main() -> None:
         i = argv.index("--seat")
         seat_override = argv[i + 1] if i + 1 < len(argv) else None
         del argv[i:i + 2]
+    attach = None
+    if "--attach" in argv:
+        i = argv.index("--attach")
+        attach = argv[i + 1] if i + 1 < len(argv) else None
+        del argv[i:i + 2]
     if "--channel" in argv:
         i = argv.index("--channel")
         channel = argv[i + 1] if i + 1 < len(argv) else None
         del argv[i:i + 2]
-    if not argv or argv[0] not in {"checkin", "status", "checkout"}:
+    if not argv or argv[0] not in {"checkin", "status", "checkout", "fetch-handoff"}:
         print(__doc__)
         return
 
@@ -127,8 +175,10 @@ def main() -> None:
         old = read_thread(tf).get("thread")
         if old:  # a thread left open by an earlier start (a crash, a /clear without checkout)
             set_root_state(old, seat, "off", dry)
-        rc, out = vercel(["post", channel, f"[{seat}] checked in · {role} · {stamp}",
-                          "--as", seat, "--label", "state=working", "--label", f"seat={seat}", "--json"], dry)
+        machine = socket.gethostname().split(".")[0]
+        rc, out = vercel(["post", channel, f"[{seat}] checked in · {role} · on {machine} · {stamp}",
+                          "--as", seat, "--label", "state=working", "--label", f"seat={seat}",
+                          "--label", f"machine={machine}", "--json"], dry)
         if rc != 0:
             print(f"board: check-in failed: {out[:300]}")
             return
@@ -144,6 +194,10 @@ def main() -> None:
             print(out)
         return
 
+    if argv[0] == "fetch-handoff":
+        fetch_handoff(project, seat, channel, dry)
+        return
+
     known = read_thread(tf)
     target = known.get("thread") or channel
     if argv[0] == "status":
@@ -152,7 +206,9 @@ def main() -> None:
         if state not in STATES or not line:
             print(f"board: status needs a state ({', '.join(sorted(STATES))}) and a line")
             return
-        rc, out = vercel(["post", target, f"[{seat}] {line}", "--as", seat, "--label", f"state={state}"], dry)
+        extra = ["--attach", attach] if attach and Path(attach).is_file() else []
+        rc, out = vercel(["post", target, f"[{seat}] {line}", "--as", seat, "--label", f"state={state}",
+                          "--label", f"seat={seat}", *extra], dry)
         print(f"board: {state} posted" if rc == 0 else f"board: post failed: {out[:300]}")
         if rc == 0 and known.get("thread"):
             set_root_state(known["thread"], seat, state, dry)
@@ -165,6 +221,13 @@ def main() -> None:
             set_root_state(known["thread"], seat, "off", dry)
         if not dry:
             tf.unlink(missing_ok=True)
+            handoff = HANDOFFS / project / f"{seat}.md"
+            if handoff.exists():
+                closed = HANDOFFS / project / "closed"
+                closed.mkdir(parents=True, exist_ok=True)
+                dest = closed / f"{datetime.now().strftime('%Y-%m-%d')}-{seat}.md"
+                handoff.rename(dest)
+                print(f"board: handoff moved to {dest}")
         print(f"board: {seat} checked out")
     else:
         print(f"board: check-out failed: {out[:300]}")

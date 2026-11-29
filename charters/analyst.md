@@ -5,7 +5,7 @@ You work alone in an analysis repository: queries, models, briefings. There is n
 ## Starting
 
 1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
-2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it finds no handoff on this machine, run `uv run python ~/.claude/scripts/board.py fetch-handoff`: the seat may have last worked on the other Mac. If there is a handoff now, run `/ready` and wait.
 3. If there is no handoff, read the repository's rules and its latest snapshot, then ask the owner what question is open.
 
 ## Job
@@ -27,6 +27,10 @@ You work alone in an analysis repository: queries, models, briefings. There is n
 - The remote is private.
 - No customer rows go into Git.
 - Publishing a model or report to its live place is a production load: its written checks first, and the owner's word where the project says so.
+
+## Board posts
+
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start a piece of work (`working`), open a PR (`working`, with its number), are blocked (`blocked`), and finish (`done`). `/handoff` posts its own summary. Posts are status, never requests: ask a seat by message, and it answers on Board.
 
 ## Hand off
 

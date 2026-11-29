@@ -86,7 +86,10 @@ up in the fresh session; `/exec-briefing` gives the owner one page across the se
 
 Handoffs live at `~/dev/handoffs/<project>/<seat>.md`, keyed by the repository's folder name,
 so two repositories with the same folder name share one handoff folder: give them
-different names.
+different names. **A handoff is a file on one machine.** Working a repo on both Macs is fine, but the best
+practice is one machine per seat. `/handoff` attaches the file to its Board post, and
+`board.py fetch-handoff` brings it to the other Mac when needed. Board shows from either Mac which machine holds each seat.
+Checking a seat out moves its handoff to `closed/`, so the folder holds only open seats.
 
 **Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
 starts (`board.py checkin` makes the channel if needed), posts its state there, and
@@ -316,7 +319,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-152 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+159 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

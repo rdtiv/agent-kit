@@ -43,8 +43,15 @@ from what you write now. That conversation will know nothing else. Write for it.
 5. Read the file back once against this conversation. Check that every instruction the
    owner gave you is under "Rules for this seat" and every decision is under "Decided".
 
-6. Post it on Board: `uv run python ~/.claude/scripts/board.py status handoff "handoff written"`.
-   If Board is unavailable, say so and carry on; it never blocks a handoff.
+6. Post a summary on Board, with the handoff attached so the other Mac can fetch it.
+   One line each for the state, what is next, and what waits on the owner:
+
+   ```
+   uv run python ~/.claude/scripts/board.py status handoff "state: <…> · next: <…> · waiting on the owner: <…>" --attach <handoff path>
+   ```
+
+   Never a secret (a key, a token, a signed URL). If Board is unavailable, say so and
+   carry on; it never blocks a handoff.
 
 7. Tell the owner, in three lines or fewer: where the handoff is, anything you could
    not capture, and that it is safe to run `/clear` and then `/ready`.
