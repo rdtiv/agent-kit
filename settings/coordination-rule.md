@@ -64,8 +64,6 @@
 - **Production state changes only through the pipeline,** never by hand.
 - **Instruction files stay small.** A line earns its place only if a seat would
   otherwise get something wrong.
-- **With the owner:** decide routine calls and report the exceptions. Put open choices on
-  a designed page, one question at a time.
 - **Judgment work** (prompts, designs, plans) gets an independent check before it is
   called done.
 - **Subagents:** the helpers in `~/.claude/agents/` pin their own model and effort, so

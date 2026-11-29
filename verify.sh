@@ -332,6 +332,9 @@ else bad "fresh install failed: $(tail -3 "$SCRATCH/i1.log")"; fi
 diff -q "$RULE_SRC" "$H1/.claude/rules/agent-kit-coordination.md" >/dev/null 2>&1 \
   && ok "doctrine matches source" || bad "doctrine differs from source"
 [ -f "$H1/.claude/CLAUDE.md" ] && bad "installer created a CLAUDE.md" || ok "CLAUDE.md untouched (absent)"
+diff -q "$REPO/settings/preferences.md" "$H1/.claude/rules/agent-kit-preferences.md" >/dev/null 2>&1 \
+  && ok "preferences match source" || bad "preferences differ from source"
+[ -e "$H1/.claude/rules/preferences.md" ] && bad "installer wrote a generic rules/preferences.md" || ok "no generic preferences.md written"
 
 H2="$SCRATCH/home2"; mkdir -p "$H2/.claude"
 cat > "$H2/.claude/CLAUDE.md" <<'LEGACY'

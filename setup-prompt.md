@@ -509,13 +509,52 @@ For a **repo-level** install, the command uses the project path instead:
 - **Production state changes only through the pipeline,** never by hand.
 - **Instruction files stay small.** A line earns its place only if a seat would
   otherwise get something wrong.
-- **With the owner:** decide routine calls and report the exceptions. Put open choices on
-  a designed page, one question at a time.
 - **Judgment work** (prompts, designs, plans) gets an independent check before it is
   called done.
 - **Subagents:** the helpers in `~/.claude/agents/` pin their own model and effort, so
   use them where they fit. Forks and built-in types are fine. The main checkout is
   integration ground; feature work happens in a worktree.
+```
+
+## Part 3b — preferences (write to `~/.claude/rules/agent-kit-preferences.md`)
+
+Write this file too, overwriting it wholesale if it exists. It is a separate file from
+Part 3; do not merge the two.
+
+```markdown
+<!--
+  Installed by agent-kit to ~/.claude/rules/agent-kit-preferences.md.
+  OWNED BY THE INSTALLER and overwritten wholesale on every ./install.sh: edit it
+  here, not there. No `paths:` frontmatter, because it loads in every session, beside
+  agent-kit-coordination.md.
+
+  The owner's standing working preferences: how a session asks, reports, publishes,
+  commits and tests. They hold in every repository, so a repository's CLAUDE.md and a
+  session's memory need not repeat them.
+-->
+
+## Working preferences
+
+- **Asking is not approval.** A question ("can you…?", "would it work to…?") gets an
+  answer, not a start. Begin only on an imperative or an approved plan, and a yes to one
+  item is not a yes to the next.
+- **Present choices plainly.**
+  - Decide the routine calls and report the exceptions.
+  - For a real choice, say in two or three plain sentences what is proposed and why, and
+    show a short now → proposed table when it helps.
+  - Separate what is settled from what needs a choice, and ask those one at a time.
+- **Publish sparingly.** Publishing a page or artifact spends a budget shared across the
+  account. Publish a finished version, or when the owner asks, never on every change.
+- **Trace before guessing.** When a live run fails, instrument it and read the trace
+  before proposing a fix.
+- **Read the result, then commit.** End a command at the test or check run, read its
+  exit and its failures, and only then commit or push in a separate command.
+- **Low-cost tests need no ask.** A cheap, targeted test (a script against a preview, or a
+  handful of live calls) runs within the budget without asking. Report what ran and what
+  it cost.
+- **No AI attribution.** Commits carry the owner's name only: no `Co-Authored-By`
+  trailer for Claude, and no "Generated with Claude Code" line in pull request
+  descriptions.
 ```
 
 ## Part 4 — verification
@@ -524,6 +563,7 @@ Run both; expected results as noted:
 
 ```sh
 node --check ~/.claude/hooks/git-destruction-guard.mjs   # → no output (clean)
+test -f ~/.claude/rules/agent-kit-preferences.md && echo PREFS   # → PREFS
 
 # settings still valid JSON
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('VALID')"

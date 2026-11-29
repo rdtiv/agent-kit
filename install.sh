@@ -87,6 +87,8 @@ node "$DIR/settings/merge-hook.mjs"
 # this replaces; do not reintroduce a conditional here.
 cp -f "$DIR/settings/coordination-rule.md" "$HOME/.claude/rules/agent-kit-coordination.md"
 echo "rule written to ~/.claude/rules/agent-kit-coordination.md"
+cp -f "$DIR/settings/preferences.md" "$HOME/.claude/rules/agent-kit-preferences.md"
+echo "preferences written to ~/.claude/rules/agent-kit-preferences.md"
 
 # Legacy installs: warn, never migrate. The old section has no reliable end
 # boundary — on a real machine it is followed by the operator's own preferences
@@ -106,7 +108,8 @@ fi
 # Post-install sanity: did the copy actually land, and is settings.json still valid?
 for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/hooks/after-compaction.mjs" \
-         "$HOME/.claude/rules/agent-kit-coordination.md"; do
+         "$HOME/.claude/rules/agent-kit-coordination.md" \
+         "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('settings.json valid')"

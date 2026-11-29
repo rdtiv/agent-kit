@@ -144,12 +144,22 @@ For a **repo-level** install, the command uses the project path instead:
 <!-- include:settings/coordination-rule.md -->
 ```
 
+## Part 3b — preferences (write to `~/.claude/rules/agent-kit-preferences.md`)
+
+Write this file too, overwriting it wholesale if it exists. It is a separate file from
+Part 3; do not merge the two.
+
+```markdown
+<!-- include:settings/preferences.md -->
+```
+
 ## Part 4 — verification
 
 Run both; expected results as noted:
 
 ```sh
 node --check ~/.claude/hooks/git-destruction-guard.mjs   # → no output (clean)
+test -f ~/.claude/rules/agent-kit-preferences.md && echo PREFS   # → PREFS
 
 # settings still valid JSON
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('VALID')"
