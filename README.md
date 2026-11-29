@@ -97,17 +97,19 @@ follows it.
 
 ## What you get
 
-**Seven named agent roles**, each pinning both its model and its reasoning effort:
+**Nine seat roles**, each a main-thread agent with a charter in `charters/`. Start a session in a role with `claude --agent <role> -n <seat>`:
+`cos`, `dev`, `review`, `lead`, `architect`, `researcher`, `docs`, `analyst`, `ops`.
+`charters/catalogue.md` holds the team sizes and seat names. Each role runs on opus at high effort.
 
-| Role | Model | Effort | For |
+**Five helper agents** a seat calls as subagents, each pinning both its model and its reasoning effort:
+
+| Helper | Model | Effort | For |
 |---|---|---|---|
 | `scout` | sonnet | medium | Read-only recon — map a subsystem, find call sites |
 | `finder` | sonnet | medium | Hunt one angle of a diff, report every candidate |
 | `implementor` | sonnet | medium | Execute one written work package |
 | `reproducer` | sonnet | high | Make a confirmed finding actually happen, in a sandbox |
-| `architect` | opus | xhigh | Turn a goal into implementor-ready specs |
 | `verifier` | opus | high | Adversarially judge one finding against the code |
-| `documentarian` | opus | high | Mission-end documentation gate |
 
 **Two guardrails.** One refuses to spawn a subagent whose definition doesn't pin both
 axes, or that names an unapproved model. The other refuses working-tree-destroying git
@@ -347,7 +349,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-141 checks: both guard behavior matrices, every agent pinning both axes, install and
+156 checks: both guard behavior matrices, every agent pinning both axes, install and
 doctrine propagation including idempotency and the migration from older layouts,
 `setup-prompt.md` matching a fresh generation, the shipped workflow parsing and not
 shadowing the built-in `code-review`, and `sync-repo.sh` against a downstream that

@@ -129,7 +129,8 @@ ag "deny  definition pins frontier"     deny  'frontier-pinned' ''
 ag "deny  definition invalid effort"    deny  'bad-effort'      ''
 ag "deny  definition model: inherit"    deny  'inherit-model'   ''
 ag "deny  definition has no frontmatter" deny 'no-frontmatter'  ''
-for a in scout finder implementor architect verifier documentarian; do
+for f in "$DIR"/agents/*.md; do
+  a=$(basename "$f" .md)
   ag "allow house type $a" allow "$a" ''
 done
 ag "allow model sonnet"                 allow ''    'sonnet'

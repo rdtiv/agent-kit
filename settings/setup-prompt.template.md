@@ -98,18 +98,6 @@ agent bodies.
 <!-- include:agents/reproducer.md -->
 ```
 
-### `~/.claude/agents/architect.md`
-
-```markdown
-<!-- include:agents/architect.md -->
-```
-
-### `~/.claude/agents/documentarian.md`
-
-```markdown
-<!-- include:agents/documentarian.md -->
-```
-
 ### `~/.claude/hooks/agent-model-guard.mjs`
 
 ```javascript
