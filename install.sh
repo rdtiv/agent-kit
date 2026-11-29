@@ -10,9 +10,10 @@ WF_MARKER="^// claude-infra-owned"
 
 mkdir -p "$HOME/.claude/agents" "$HOME/.claude/hooks" "$HOME/.claude/commands" \
          "$HOME/.claude/rules" "$HOME/.claude/scripts" "$HOME/.claude/workflows" \
-         "$HOME/.claude/charters"
+         "$HOME/.claude/charters" "$HOME/.claude/packs"
 cp "$DIR"/agents/*.md "$HOME/.claude/agents/"
 cp "$DIR"/charters/*.md "$HOME/.claude/charters/"
+cp "$DIR"/packs/*.md "$HOME/.claude/packs/"
 cp "$DIR"/hooks/* "$HOME/.claude/hooks/"
 cp "$DIR"/commands/*.md "$HOME/.claude/commands/"
 # scripts/ holds executables the doctrine tells you to RUN (as opposed to hooks,
