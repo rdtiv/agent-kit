@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Idempotently reconcile the delegation hooks in a settings.json:
 //   - PreToolUse  : git-destruction-guard (no destructive git without review)
+//   - SessionStart: after-compaction (re-read the handoff and charter after a compaction)
 //   - removed     : session-protocol (the session banner, deleted upstream)
 //   - removed     : agent-model-guard (subagent pinning; retired in v2)
 // Creates the file/objects as needed; never clobbers existing hooks or settings.
@@ -93,6 +94,12 @@ ensure(
   "Bash",
   `node "${cmdPrefix}/.claude/hooks/git-destruction-guard.mjs"`,
   "git-destruction-guard",
+);
+ensure(
+  "SessionStart",
+  "compact",
+  `node "${cmdPrefix}/.claude/hooks/after-compaction.mjs"`,
+  "after-compaction",
 );
 
 // The session banner was deleted upstream: ~250 words injected into every session

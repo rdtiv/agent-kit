@@ -89,6 +89,12 @@ agent bodies.
 <!-- include:agents/reproducer.md -->
 ```
 
+### `~/.claude/hooks/after-compaction.mjs`
+
+```javascript
+<!-- include:hooks/after-compaction.mjs -->
+```
+
 ### `~/.claude/hooks/git-destruction-guard.mjs`
 
 ```javascript
@@ -110,6 +116,17 @@ append to an existing `PreToolUse` array):
           {
             "type": "command",
             "command": "node \"$HOME/.claude/hooks/git-destruction-guard.mjs\""
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.claude/hooks/after-compaction.mjs\""
           }
         ]
       }

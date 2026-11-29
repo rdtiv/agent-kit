@@ -296,6 +296,17 @@ else
   [ "$stale" -eq 0 ] && ok "no stale manifest entries"
 fi
 
+section "after-compaction hook"
+AC="$DIR/hooks/after-compaction.mjs"
+out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | node "$AC"); rc=$?
+[ $rc -eq 0 ] && printf '%s' "$out" | grep -q 'charters/cos.md' && ok "names the seat's own charter" || bad "after-compaction did not name charters/cos.md: $out"
+out=$(printf '%s' '{"source":"compact"}' | node "$AC")
+printf '%s' "$out" | grep -q 'seat.py' && ok "without a role, still points at the handoff" || bad "after-compaction without a role: $out"
+out=$(printf '%s' '{"source":"compact","agent_type":"../../etc"}' | node "$AC")
+printf '%s' "$out" | grep -q 'etc' && bad "after-compaction echoed an unsafe role" || ok "an unsafe role name is not echoed"
+out=$(printf '%s' 'not json' | node "$AC"); rc=$?
+[ $rc -eq 0 ] && [ -z "$out" ] && ok "unparseable input fails open" || bad "after-compaction on bad input: rc=$rc $out"
+
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
   n=$(basename "$f" .md)
@@ -391,8 +402,8 @@ JSON
 node "$DIR/settings/merge-hook.mjs" --target "$MHSET" --prefix '$HOME' > "$SCRATCH/mh1.log" 2>&1
 grep -q 'session-protocol' "$MHSET" && bad "session-protocol entry survived merge-hook remove()" \
   || ok "session-protocol entry removed by merge-hook"
-grep -q '"SessionStart"' "$MHSET" && bad "empty SessionStart key left behind" \
-  || ok "empty SessionStart key removed"
+grep -q 'after-compaction' "$MHSET" && ok "after-compaction added under SessionStart" \
+  || bad "after-compaction missing after merge-hook"
 grep -q 'agent-model-guard' "$MHSET" && bad "retired agent-model-guard survived merge-hook" \
   || ok "retired agent-model-guard removed by merge-hook"
 grep -q 'git-destruction-guard' "$MHSET" && ok "git-destruction-guard present after remove()" \
