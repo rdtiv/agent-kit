@@ -298,13 +298,16 @@ fi
 
 section "after-compaction hook"
 AC="$DIR/hooks/after-compaction.mjs"
-out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | node "$AC"); rc=$?
+ACH="$SCRATCH/achome"; mkdir -p "$ACH/.claude/scripts"; : > "$ACH/.claude/scripts/seat.py"
+out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$ACH" node "$AC"); rc=$?
 [ $rc -eq 0 ] && printf '%s' "$out" | grep -q 'charters/cos.md' && ok "names the seat's own charter" || bad "after-compaction did not name charters/cos.md: $out"
-out=$(printf '%s' '{"source":"compact"}' | node "$AC")
+out=$(printf '%s' '{"source":"compact"}' | HOME="$ACH" node "$AC")
 printf '%s' "$out" | grep -q 'seat.py' && ok "without a role, still points at the handoff" || bad "after-compaction without a role: $out"
-out=$(printf '%s' '{"source":"compact","agent_type":"../../etc"}' | node "$AC")
+out=$(printf '%s' '{"source":"compact","agent_type":"../../etc"}' | HOME="$ACH" node "$AC")
 printf '%s' "$out" | grep -q 'etc' && bad "after-compaction echoed an unsafe role" || ok "an unsafe role name is not echoed"
-out=$(printf '%s' 'not json' | node "$AC"); rc=$?
+out=$(printf '%s' '{"source":"compact","agent_type":"cos"}' | HOME="$SCRATCH/nokit" node "$AC")
+[ -z "$out" ] && ok "silent where the kit is not installed" || bad "after-compaction spoke without an install: $out"
+out=$(printf '%s' 'not json' | HOME="$ACH" node "$AC"); rc=$?
 [ $rc -eq 0 ] && [ -z "$out" ] && ok "unparseable input fails open" || bad "after-compaction on bad input: rc=$rc $out"
 
 section "agent definitions pin both axes"
@@ -593,8 +596,9 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || ok "sync-repo retired commands/orchestrate.md"
   [ -f "$DOWN/.claude/hooks/session-protocol.sh" ] && bad "hooks/session-protocol.sh not retired by sync-repo" \
     || ok "sync-repo retired hooks/session-protocol.sh"
-  [ -f "$DOWN/.claude/agents/documentarian.md" ] && bad "agents/documentarian.md not retired by sync-repo" \
-    || ok "sync-repo retired agents/documentarian.md"
+  [ -f "$DOWN/.claude/agents/documentarian.md" ] && grep -q 'documentarian.md: retired upstream' "$SCRATCH/sync.log" \
+    && ok "a retired agent downstream is reported, and left as the repo's own" \
+    || bad "sync-repo deleted or ignored a retired downstream agent"
   cmp -s "$SCRATCH/architect-seed.md" "$DOWN/.claude/agents/architect.md" \
     && ok "a repo's own architect agent is not patched from the architect seat role" \
     || bad "sync-repo patched a downstream architect.md from the seat role"
@@ -644,7 +648,7 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     || bad "unrelated hook lost during sync retirement"
 
   bodies_after=$(sed -n '/^---$/,/^---$/!p' /dev/null 2>/dev/null; \
-    for f in "$DOWN"/.claude/agents/*.md; do [ "$(basename "$f")" = architect.md ] && continue
+    for f in "$DOWN"/.claude/agents/*.md; do n=$(basename "$f"); { [ "$n" = architect.md ] || [ "$n" = documentarian.md ]; } && continue
       awk 'f{print} /^---$/{c++} c==2 && !f{f=1}' "$f"; done | shasum | cut -d' ' -f1)
   # Compare bodies only (frontmatter is expected to change). architect.md is the repo's
   # own subagent in this fixture, checked separately above.

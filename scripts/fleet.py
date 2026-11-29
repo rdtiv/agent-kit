@@ -31,6 +31,8 @@ WINDOW = 1_000_000  # every current model; the status line reports the real figu
 
 
 def alive(pid: int) -> bool:
+    if pid <= 0:  # os.kill(0, 0) signals our own process group and would succeed
+        return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -141,6 +143,8 @@ def main() -> None:
         try:
             s = json.loads(f.read_text())
         except ValueError:
+            continue
+        if not s.get("sessionId") or not s.get("cwd"):
             continue
         if not alive(int(s.get("pid", 0) or 0)) or not str(s.get("cwd", "")).startswith(args.cwd_prefix):
             continue

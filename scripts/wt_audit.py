@@ -93,7 +93,10 @@ def main() -> None:
         ignored_lines = run(
             "git", "status", "--porcelain", "--ignored", "--untracked-files=normal", cwd=path
         ).stdout.splitlines()
-        ignored = [ln[3:] for ln in ignored_lines if ln.startswith("!!") and not any(x in ln for x in REBUILDABLE)]
+        ignored = [
+            ln[3:] for ln in ignored_lines
+            if ln.startswith("!!") and not set(ln[3:].rstrip("/").split("/")) & set(REBUILDABLE)
+        ]
         rows.append((status, path.name, len(dirty), len(ignored), ignored[:4]))
 
     for status, name, dirty, ignored, sample in sorted(rows):

@@ -19,7 +19,8 @@
   I don't recognise" behaviour the paragraph above exists to prevent.
 
   install.sh retires every entry at user scope. sync-repo.sh retires hooks/, commands/,
-  scripts/, workflows/ and agents/ entries downstream; rules/ entries are user scope only.
+  scripts/ and workflows/ entries downstream, and reports agents/ entries (a downstream
+  agent body is the repo's own); rules/ entries are user scope only.
 
   Format: one repo-relative path per line. Blank lines and <!-- --> comments ignored.
 -->

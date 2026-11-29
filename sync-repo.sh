@@ -180,6 +180,13 @@ retire_from() { # $1 = subdir ("hooks" | "commands" | "scripts" | "workflows" | 
     # ground; retirement deletes by path, so without this check the very file the
     # copy loop protects gets removed the moment a workflows/ entry is listed.
     case "$rel" in
+      agents/*)
+        # An agent body downstream is the repo's own (see the agents block), so a
+        # retired agent is reported for the repo to delete, never removed by path.
+        echo "  $(basename "$rel"): retired upstream — left in place; delete it if the repo no longer uses it"
+        WARNINGS+=("$rel is retired upstream; the downstream copy is the repo's own, so it was left in place")
+        continue
+        ;;
       workflows/*)
         if ! head -n 1 "$dest" | grep -Eq "$WF_MARKER"; then
           echo "  $(basename "$rel"): listed for retirement but NOT agent-kit-owned — left untouched"

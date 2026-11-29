@@ -12,8 +12,10 @@
 > only to serve that workflow.
 
 **What it installs:** helper agents that pin their own model and effort, the
-nine seat roles' agents and charters, and a `PreToolUse` hook that refuses
-working-tree-destroying git outside a worktree or scratch path.
+coordination rule and working preferences, a `PreToolUse` hook that refuses
+working-tree-destroying git outside a worktree or scratch path, and an
+after-compaction hook. The seat roles, charters, packs and scripts need the
+repository: run `./install.sh` from a clone to get them.
 
 
 ---
@@ -26,8 +28,8 @@ working-tree-destroying git outside a worktree or scratch path.
    already exists, overwrite it (these are the canonical versions).
 3. **Merge** — do not overwrite — the settings fragment in **Part 2** into
    `~/.claude/settings.json`: read the existing file, add the `PreToolUse`
-   entries to its `hooks` object (create `hooks` if absent, append to an
-   existing `PreToolUse` array rather than replacing it), and re-validate that
+   and `SessionStart` entries to its `hooks` object (create `hooks` if absent, append
+   to existing arrays rather than replacing them), and re-validate that
    the result parses as JSON.
 4. **Write** the section in **Part 3** to
    `~/.claude/rules/agent-kit-coordination.md`, overwriting it wholesale if
@@ -47,9 +49,9 @@ working-tree-destroying git outside a worktree or scratch path.
    swap the hook command to an absolute node path).
 
 **Repo-level install (optional, per repository):** for repos that also run
-cloud sessions (where `~/.claude` doesn't exist), copy the same seven agent
+cloud sessions (where `~/.claude` doesn't exist), copy the helper agent
 files + the hooks into the repo's `.claude/agents/` and `.claude/hooks/`, add
-the same `PreToolUse` blocks to the repo's `.claude/settings.json`, whitelist
+the same `PreToolUse` and `SessionStart` blocks to the repo's `.claude/settings.json`, whitelist
 `.claude/agents/` and `.claude/hooks/` in `.gitignore` if `.claude/*` is
 ignored, and land it as a PR. Repo-specific conventions (lint commands, house
 review doctrine, port rules) may be folded into the repo-level copies of the
@@ -283,7 +285,9 @@ after), and the command/output evidence for REPRODUCED or CONTRADICTED.
 // compactions happen while a seat sits idle, so the next turn starts from less than
 // the seat had. Plain stdout on SessionStart is added to the session as context.
 // Fails open: any problem prints nothing and exits 0.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 let input = {};
 try {
@@ -291,6 +295,10 @@ try {
 } catch {
   process.exit(0);
 }
+// A synced repo's cloud session has no ~/.claude install: pointing it at missing
+// files would only cost it turns, so say nothing there.
+if (!existsSync(join(homedir(), ".claude", "scripts", "seat.py"))) process.exit(0);
+
 const role = typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type)
   ? input.agent_type
   : null;
@@ -406,7 +414,7 @@ process.stdin.on("end", () => {
 ## Part 2 — settings fragment (MERGE into `~/.claude/settings.json`)
 
 Add these entries to the `hooks` object (create `hooks` if it doesn't exist;
-append to an existing `PreToolUse` array):
+append to existing `PreToolUse` and `SessionStart` arrays):
 
 ```json
 {
@@ -453,7 +461,8 @@ For a **repo-level** install, the command uses the project path instead:
 ## How the team works
 
 - **Seats.** A project is run by long-lived seats, each started in its role with
-  `claude --agent <role> -n <project>-<role>`. The charters are in `~/.claude/charters/`.
+  `claude --agent <role> -n <seat>`, one name per seat (`<project>-dev2` for a second
+  dev). The charters are in `~/.claude/charters/`.
   cos coordinates, opens seats and merges. A seat holds a handoff at
   `~/dev/handoffs/<project>/<seat>.md`: write it with `/handoff`, pick it up with `/ready`.
 - **Messages.**

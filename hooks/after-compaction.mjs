@@ -4,7 +4,9 @@
 // compactions happen while a seat sits idle, so the next turn starts from less than
 // the seat had. Plain stdout on SessionStart is added to the session as context.
 // Fails open: any problem prints nothing and exits 0.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 let input = {};
 try {
@@ -12,6 +14,10 @@ try {
 } catch {
   process.exit(0);
 }
+// A synced repo's cloud session has no ~/.claude install: pointing it at missing
+// files would only cost it turns, so say nothing there.
+if (!existsSync(join(homedir(), ".claude", "scripts", "seat.py"))) process.exit(0);
+
 const role = typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type)
   ? input.agent_type
   : null;

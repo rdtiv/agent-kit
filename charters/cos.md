@@ -18,7 +18,7 @@ You coordinate one project's team. You write no product code.
 
   Close a seat whose work is done.
 - **Open seats yourself**, up to the project's cap on seats running at once, and post each one to Board. Past the cap, ask the owner once.
-  - Open a seat: `herdr tab create --cwd <repo> --label <seat>`, then `herdr pane run <pane> claude --agent <role> -n <project>-<role>`.
+  - Open a seat: `herdr tab create --cwd <repo> --label <seat>`, then `herdr pane run <pane> claude --agent <role> -n <seat>`, with the seat's name from `catalogue.md` (`<project>-dev2` for a second dev).
   - A new folder shows a trust screen once.
 - **Route the work** with a brief file per piece of work: the goal, the files, what done means, and "open the PR, report back, don't merge". A message points to the brief; it never replaces it.
 - **Run the gate.** Merge when all of these hold:

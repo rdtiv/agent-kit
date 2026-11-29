@@ -104,7 +104,7 @@ follows it.
 ## What you get
 
 **Nine seat roles.** Each is a main-thread agent with a charter in `charters/`. Start a
-session in a role with `claude --agent <role> -n <project>-<role>`; a project can make
+session in a role with `claude --agent <role> -n <seat>`; a project can make
 one the default with `"agent": "cos"` in its `.claude/settings.json`.
 
 | Role | Job |
@@ -254,12 +254,13 @@ the situation, sets up what the project lacks, and opens the first team, startin
 itself and one dev.
 
 **2. Seats come and go through cos.** cos opens each seat in its own Herdr tab with
-`claude --agent <role> -n <project>-<role>`, hands it a brief, and reports to the
+`claude --agent <role> -n <seat>` (one name per seat, such as `<project>-dev2`), hands it
+a brief, and reports to the
 project's Board channel. Before a `/clear`, a seat runs `/handoff`; the fresh session
 runs `/ready`.
 
 **3. Solo work** is a plain session in the dev role, in its own worktree:
-`claude -w <name> --agent dev`.
+`claude -w <name> --agent dev -n <project>-dev`. The name is what `/handoff` and `/ready` key on.
 
 **4. Review before every merge.** The review seat (or cos, in a small build) runs
 `/code-review high --comment <PR>` by PR number, from its own checkout.
@@ -368,7 +369,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-128 checks: both guard behavior matrices, every agent pinning both axes, install and
+129 checks: both guard behavior matrices, every agent pinning both axes, install and
 doctrine propagation including idempotency and the migration from older layouts,
 `setup-prompt.md` matching a fresh generation, the shipped workflow parsing and not
 shadowing the built-in `code-review`, and `sync-repo.sh` against a downstream that
