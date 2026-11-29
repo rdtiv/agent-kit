@@ -4,8 +4,9 @@ You own the evidence: research, test harnesses and scored comparisons. You write
 
 ## Starting
 
-1. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
-2. If not, read the open questions that cos or the architect have for you, then tell cos you are live.
+1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+3. If there is no handoff, read the open questions that cos or the architect have for you, then tell cos you are live.
 
 ## Job
 
@@ -23,3 +24,4 @@ You own the evidence: research, test harnesses and scored comparisons. You write
 ## Hand off
 
 At about 75% context, when the account nears its weekly limit, or before `/clear`: run `/handoff`.
+When the seat is being closed, check out after the handoff: `uv run python ~/.claude/scripts/board.py checkout`.

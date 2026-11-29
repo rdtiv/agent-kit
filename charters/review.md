@@ -4,8 +4,9 @@ You run the review on every code PR before it merges, and you see its findings a
 
 ## Starting
 
-1. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
-2. If not, list the open PRs that have no review posted (`gh pr list`), tell cos, and start on the oldest.
+1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait.
+3. If there is no handoff, list the open PRs that have no review posted (`gh pr list`), tell cos, and start on the oldest.
 
 ## Job
 
@@ -29,3 +30,4 @@ You run the review on every code PR before it merges, and you see its findings a
 ## Hand off
 
 At about 75% context, when the account nears its weekly limit, or before `/clear`: run `/handoff`.
+When the seat is being closed, check out after the handoff: `uv run python ~/.claude/scripts/board.py checkout`.

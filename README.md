@@ -83,6 +83,11 @@ imports the ones that fit, for example `@~/.claude/packs/web.md` in its CLAUDE.m
 
 **Seat commands.** `/handoff` writes a seat's handoff before `/clear`; `/ready` picks it
 up in the fresh session; `/exec-briefing` gives the owner one page across the seats.
+
+**Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
+starts (`board.py checkin` makes the channel if needed), posts its state there, and
+checks out when it is closed. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
+`~/.claude/settings.json` so every session reaches the right board.
 Handoffs live at `~/dev/handoffs/<project>/<seat>.md`, keyed by the repository's folder name,
 so two repositories with the same folder name share one handoff folder: give them
 different names.
@@ -310,7 +315,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-139 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+151 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

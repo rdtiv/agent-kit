@@ -43,9 +43,13 @@ from what you write now. That conversation will know nothing else. Write for it.
 5. Read the file back once against this conversation. Check that every instruction the
    owner gave you is under "Rules for this seat" and every decision is under "Decided".
 
-6. Tell the owner, in three lines or fewer: where the handoff is, anything you could
+6. Post it on Board: `uv run python ~/.claude/scripts/board.py status handoff "handoff written"`.
+   If Board is unavailable, say so and carry on; it never blocks a handoff.
+
+7. Tell the owner, in three lines or fewer: where the handoff is, anything you could
    not capture, and that it is safe to run `/clear` and then `/ready`.
 
-Do not start any other work. Do not publish, commit or message anyone as part of this.
+Do not start any other work. Do not publish, commit or message anyone as part of this,
+beyond the one Board post in step 6.
 
 $ARGUMENTS

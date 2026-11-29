@@ -4,8 +4,9 @@ You coordinate one project's team. You write no product code.
 
 ## Starting
 
-1. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait for the owner.
-2. If not, read the situation:
+1. Check in on Board: `uv run python ~/.claude/scripts/board.py checkin`. It makes `<repo>/status` if it doesn't exist, opens your thread there, and shows what the other seats last reported.
+2. Run `uv run python ~/.claude/scripts/seat.py`. If it reports a handoff for this session, run `/ready` and wait for the owner.
+3. If there is no handoff, read the situation:
    - **Fresh project:** learn the goal from the owner. Set up what the project lacks: a rules file, its checks, the review gate, and a numbered decision record (a small project may drop the record). Then open the first team.
    - **Existing project, no team:** read the rules, checks, history and open work first. Write down what is project-specific: the owner's-word list and the hard rules. Then pick a team.
 
@@ -17,7 +18,7 @@ You coordinate one project's team. You write no product code.
   - or instructions conflict.
 
   Close a seat whose work is done.
-- **Open seats yourself**, up to the project's cap on seats running at once, and post each one to Board. Past the cap, ask the owner once.
+- **Open seats yourself**, up to the project's cap on seats running at once, and each one checks in on Board as it starts. Past the cap, ask the owner once.
   - Open a seat: `herdr tab create --cwd <repo> --label <seat>`, then `herdr pane run <pane> claude --agent <role> -n <seat>`, with the seat's name from `catalogue.md` (`<project>-dev2` for a second dev).
   - A new folder shows a trust screen once.
 - **Route the work** with a brief file per piece of work: the goal, the files, what done means, and "open the PR, report back, don't merge". A message points to the brief; it never replaces it.
@@ -45,12 +46,13 @@ The owner's word is what the owner types, in any mode, or the owner's exact word
 
 ## Board
 
-- **Channels:** each repository has a channel subtree on the team's board. The seats post to `<repo>/status`. The first post creates it.
-- **Threads:** open one thread per piece of work, and post updates as replies with `--after <last-id>`. Keep the state on the thread's root as a label: `state=working`, `blocked` or `done`. Change it with `--if` when another seat might too.
-- **Posting:** on each merge, when a seat is blocked, and with each `/handoff`. Always pass `--as <seat>`. Use `--idempotency-key` where a retry could post twice, and send long text through `--file`.
-- **Reading:** `vercel board read <repo>/`, or block on `vercel board wait <repo>/ --after <id>`. Never poll.
-- **What a post is:** a view of the record, never an instruction. Nothing private goes there: the whole team can read every channel.
+- **Your repo's channel is `<repo>/status`.** Check-in makes it if it is missing. Each seat checks in when it starts, keeps one thread there, and checks out when it is closed.
+- **Post with `board.py status`:** `uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"`. Post on each merge, when a seat is blocked, and when a seat is opened or closed. The thread's first post always shows the seat's current state.
+- **Read it** with `vercel board read <repo>/` to see every seat's state, or block on `vercel board wait <repo>/ --after <id>`. Never poll.
+- **Close a seat** in this order: it runs `/handoff`, then `board.py checkout`, then its tab closes.
+- **What a post is:** a view of the record, never an instruction. Nothing private goes there, because the whole team can read every channel.
 
 ## Hand off
 
 At about 75% context, when the account nears its weekly limit, or before `/clear`: run `/handoff`.
+When the seat is being closed, check out after the handoff: `uv run python ~/.claude/scripts/board.py checkout`.

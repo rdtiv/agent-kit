@@ -330,6 +330,16 @@ got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"t1"}'); [ "$got" = "
 mkdir -p "$SCRATCH/proj/.claude"; printf '{"agent":"ops"}\n' > "$SCRATCH/proj/.claude/settings.json"
 got=$(sn '{"nameSource":"derived","agent":null,"sessionId":"none","cwd":"'"$SCRATCH/proj"'"}'); [ "$got" = "ops" ] && ok "with no transcript row, the repo's settings name the role" || bad "settings role not read: $got"
 
+section "board check-in"
+BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" 2>&1)
+printf '%s' "$BO" | grep -q 'checkin' && ok "board.py prints its usage" || bad "board.py usage missing: $BO"
+BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --dry-run 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "board.py never fails a seat's start (exit 0)" || bad "board.py exited $rc"
+for f in "$DIR"/charters/*.md; do
+  [ "$(basename "$f")" = catalogue.md ] && continue
+  grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
+done
+
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
   n=$(basename "$f" .md)
