@@ -93,7 +93,10 @@ Checking a seat out moves its handoff to `closed/`, so the folder holds only ope
 
 **Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
 starts (`board.py checkin` makes the channel if needed), posts its state there, and
-checks out when it is closed. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
+checks out when it is closed. The thread's first post is the seat's card: each status
+rewrites it to the latest line and state, because a channel view shows the card in full
+and only a count of replies; the line is also posted as a reply, for the history.
+Channel names are the repo's folder name in lowercase. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
 `~/.claude/settings.json` so every session reaches the right board.
 
 **Two hooks.** One refuses working-tree-destroying git outside a worktree or scratch
@@ -319,7 +322,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-160 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+163 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

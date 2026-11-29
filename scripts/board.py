@@ -3,9 +3,14 @@
 Each repository has a channel, <repo>/status. A seat checks in when it starts:
 the channel is made if it doesn't exist yet, the seat opens a thread of its own
 with state=working, and the channel's latest threads are printed so the seat
-sees what the others last reported. Later posts are replies in that thread, and
-checking out closes it with state=off and moves the seat's handoff to
-<project>/closed/<date>-<seat>.md, so the live folder holds only open seats.
+sees what the others last reported. The thread's first post is the seat's card: a
+channel view shows each card in full but only a count of its replies, so every status
+rewrites the card to the latest line and state, and also posts the line as a reply,
+which keeps the history and brings the thread up. Checking out sets the card to off
+and moves the seat's handoff to <project>/closed/<date>-<seat>.md, so the live folder
+holds only open seats. With --channel naming another channel, status posts there as a
+thread of its own (kind=note) and leaves the card alone: news about another project
+goes to that project's channel.
 
 The board is the one BOARD_URL names, or the team BOARD_SCOPE names. When neither
 is set and the login has more than one team, the Vercel CLI refuses to guess, and
@@ -28,7 +33,11 @@ and a live test, both 2026-11-29: `channels create` leaves an existing channel a
 {"message": {"id": ...}}; `label <id> k=v --as <profile>` changes a message the profile wrote;
 `read <channel> --label k=v --json` returns {"threads": [{"message": {"id", "labels"}}]};
 `read <id> --json` returns {"message", "replies"}, each message with "createdAt" and
-"attachments": [{"id", "name"}]; `download <attachment-id> <path>` saves one.
+"attachments": [{"id", "name"}]; `download <attachment-id> <path>` saves one;
+`edit <id> <text> --as <profile>` rewrites a message that profile wrote. The pattern (one
+first post kept current, state in its labels) is Board's own: its agent skill says "Keep
+shared state in labels on the thread's root" (github.com/vercel/board, skills/board/SKILL.md,
+read 2026-11-29), and its viewer lists a thread by its root with only a count of replies.
 """
 
 from __future__ import annotations
@@ -87,6 +96,25 @@ def set_root_state(thread: str, seat: str, state: str, dry: bool) -> None:
     rc, out = vercel(["label", thread, f"state={state}", "--as", seat], dry)
     if rc != 0:
         print(f"board: could not update the thread's state: {out[:200]}")
+
+
+def card_text(seat: str, state: str, line: str, known: dict) -> str:
+    """The seat's card: its thread's first post, which a channel view shows in full.
+
+    A label never expires, so a seat that stops without checking out stays
+    state=working; the date in the card says how old that is.
+    """
+    where = f" · {known['role']} on {known['machine']}" if known.get("role") and known.get("machine") else ""
+    stamp = datetime.now().astimezone().strftime("%b %d %H:%M")
+    return f"[{seat}] {state} · {line}{where} · {stamp}"
+
+
+def update_card(thread: str, seat: str, state: str, line: str, known: dict, dry: bool) -> None:
+    """Rewrite the card to the latest line, then set its state label."""
+    rc, out = vercel(["edit", thread, card_text(seat, state, line, known), "--as", seat], dry)
+    if rc != 0:
+        print(f"board: could not update the card: {out[:200]}")
+    set_root_state(thread, seat, state, dry)
 
 
 def thread_file(project: str, seat: str) -> Path:
@@ -196,6 +224,7 @@ def main() -> None:
     if not seat:
         print("board: this session has no seat name, so it does not check in. Run /rename <seat> first.")
         return
+    explicit = channel
     channel = channel or f"{channel_slug(project)}/status"
     tf = thread_file(project, seat)
     stamp = datetime.now().astimezone().strftime("%H:%M")
@@ -207,11 +236,12 @@ def main() -> None:
         rc, out = vercel(["channels", "create", channel], dry)
         if rc != 0:
             print(f"board: could not make {channel} ({out[:200]}); trying the post anyway")
-        old = read_thread(tf).get("thread")
-        if old:  # a thread left open by an earlier start (a crash, a /clear without checkout)
-            set_root_state(old, seat, "off", dry)
+        prev = read_thread(tf)
+        if prev.get("thread"):  # a thread left open by an earlier start (a crash, a /clear without checkout)
+            update_card(prev["thread"], seat, "off", "closed without a check-out", prev, dry)
         machine = socket.gethostname().split(".")[0]
-        rc, out = vercel(["post", channel, f"[{seat}] checked in · {role} · on {machine} · {stamp}",
+        me = {"role": role, "machine": machine}
+        rc, out = vercel(["post", channel, card_text(seat, "working", "checked in", me),
                           "--as", seat, "--label", "state=working", "--label", f"seat={seat}",
                           "--label", f"machine={machine}", "--json"], dry)
         if rc != 0:
@@ -220,7 +250,7 @@ def main() -> None:
         msg_id = message_id(out)
         if msg_id and not dry:
             tf.parent.mkdir(parents=True, exist_ok=True)
-            tf.write_text(json.dumps({"channel": channel, "thread": msg_id, "at": stamp}) + "\n")
+            tf.write_text(json.dumps({"channel": channel, "thread": msg_id, "at": stamp, **me}) + "\n")
         elif not dry:
             print("board: the check-in posted, but its id was not in the CLI's answer; status posts will start new threads")
         print(f"board: {seat} checked in on {channel}")
@@ -234,7 +264,11 @@ def main() -> None:
         return
 
     known = read_thread(tf)
-    target = known.get("thread") or channel
+    # --channel naming another channel than the seat's own posts news there, as a thread of
+    # its own; the seat's card and thread stay as they are.
+    home = known.get("channel") or f"{channel_slug(project)}/status"
+    elsewhere = bool(explicit) and explicit != home
+    target = channel if elsewhere else (known.get("thread") or channel)
     if argv[0] == "status":
         state = argv[1] if len(argv) > 1 else ""
         line = argv[2] if len(argv) > 2 else ""
@@ -244,18 +278,28 @@ def main() -> None:
         extra = ["--attach", attach] if attach and Path(attach).is_file() else []
         if attach and not extra:
             print(f"board: {attach} is not a file, so the post goes without it")
+        if elsewhere:
+            rc, out = vercel(["post", channel, f"[{seat}] {line}", "--as", seat, "--label", "kind=note",
+                              "--label", f"seat={seat}", *extra], dry)
+            print(f"board: posted on {channel}" if rc == 0 else f"board: post failed: {out[:300]}")
+            return
+        # The reply keeps the history and brings the thread up; the card shows the latest line.
         rc, out = vercel(["post", target, f"[{seat}] {line}", "--as", seat, "--label", f"state={state}",
                           "--label", f"seat={seat}", *extra], dry)
         print(f"board: {state} posted" if rc == 0 else f"board: post failed: {out[:300]}")
         if rc == 0 and known.get("thread"):
-            set_root_state(known["thread"], seat, state, dry)
+            update_card(known["thread"], seat, state, line, known, dry)
         return
+
+    if elsewhere:
+        print(f"board: check-out is on the seat's own thread; {channel} is left as it is")
+        target = known.get("thread") or home
 
     line = argv[1] if len(argv) > 1 else "checked out"
     rc, out = vercel(["post", target, f"[{seat}] {line} · {stamp}", "--as", seat, "--label", "state=off"], dry)
     if rc == 0:
         if known.get("thread"):
-            set_root_state(known["thread"], seat, "off", dry)
+            update_card(known["thread"], seat, "off", line, known, dry)
             vercel(["label", known["thread"], "closed=true", "--as", seat], dry)  # fetch-handoff skips it
         if not dry:
             tf.unlink(missing_ok=True)

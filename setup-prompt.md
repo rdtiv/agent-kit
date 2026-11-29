@@ -633,6 +633,10 @@ For a **repo-level** install, the command uses the project path instead:
   tell the owner can go there; a secret (a key, a token) never does.
   - Every seat checks in on its repo's channel, `<repo>/status`, when it starts, and
     checks out when it is closed (`~/.claude/scripts/board.py`).
+  - A seat's thread opens with its card, which `board.py status` keeps at the latest
+    line and state; the replies are its history.
+  - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
+    setup. News about another project goes to that project's channel (`--channel`).
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
     the session's environment.
   - **Best practice: work each seat on one machine.** Its handoff is a file on that

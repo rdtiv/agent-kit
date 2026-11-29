@@ -341,6 +341,20 @@ mkdir -p "$SCRATCH/My.Repo"
 BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'channels create my-repo/status' \
   && ok "a repo named with capitals or dots gets a channel Board accepts" || bad "channel not slugged: $BO"
+mkdir -p "$SNH/dev/handoffs/My.Repo/board"
+printf '{"channel":"my-repo/status","thread":"msg_T","at":"09:00","role":"cos","machine":"m1"}\n' > "$SNH/dev/handoffs/My.Repo/board/proj-cos.json"
+bp() { (cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" "$@" --seat proj-cos --dry-run 2>&1); }
+BO=$(bp status working "PR 7 open")
+printf '%s' "$BO" | grep -q 'post msg_T \[proj-cos\] PR 7 open' \
+  && printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] working · PR 7 open · cos on m1 · ' \
+  && printf '%s' "$BO" | grep -q 'label msg_T state=working' \
+  && ok "status replies in the seat's thread and rewrites its card to the line" || bad "status card: $BO"
+BO=$(bp status done "shipped" --channel other/status)
+printf '%s' "$BO" | grep -q 'post other/status \[proj-cos\] shipped .*kind=note' && ! printf '%s' "$BO" | grep -q 'msg_T' \
+  && ok "status on another channel posts a note there and leaves the card alone" || bad "status --channel: $BO"
+BO=$(bp checkout)
+printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'label msg_T closed=true' \
+  && ok "check-out sets the card to off" || bad "checkout card: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
