@@ -24,7 +24,7 @@ Usage: uv run python ~/.claude/scripts/board.py checkin
 status takes --attach <file>; /handoff attaches the seat's handoff, so fetch-handoff can
 bring the latest copy to a machine that has none (the other Mac). It never overwrites a
 local handoff.
-Options: --channel <path> (default <repo>/status, the repo's name in lowercase), --seat <name> (default: this session's
+Options: --channel <path> (default <repo>/status; lowercased, as Board requires), --seat <name> (default: this session's
 seat), --dry-run (print, run nothing)
 
 CLI behaviour relied on, from the Vercel CLI 68.0.0 docs (vercel.com/docs/board/cli-reference)
@@ -224,7 +224,8 @@ def main() -> None:
     if not seat:
         print("board: this session has no seat name, so it does not check in. Run /rename <seat> first.")
         return
-    explicit = channel
+    explicit = "/".join(channel_slug(seg) for seg in channel.split("/") if seg) if channel else None
+    channel = explicit
     channel = channel or f"{channel_slug(project)}/status"
     tf = thread_file(project, seat)
     stamp = datetime.now().astimezone().strftime("%H:%M")
@@ -263,7 +264,8 @@ def main() -> None:
         fetch_handoff(project, seat, channel, dry)
         return
 
-    known = read_thread(tf)
+    # A thread file from before the card kept no role or machine: take them from this session.
+    known = {"role": role_of(rec) or "session", "machine": socket.gethostname().split(".")[0], **read_thread(tf)}
     # --channel naming another channel than the seat's own posts news there, as a thread of
     # its own; the seat's card and thread stay as they are.
     home = known.get("channel") or f"{channel_slug(project)}/status"

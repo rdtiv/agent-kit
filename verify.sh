@@ -352,6 +352,14 @@ printf '%s' "$BO" | grep -q 'post msg_T \[proj-cos\] PR 7 open' \
 BO=$(bp status done "shipped" --channel other/status)
 printf '%s' "$BO" | grep -q 'post other/status \[proj-cos\] shipped .*kind=note' && ! printf '%s' "$BO" | grep -q 'msg_T' \
   && ok "status on another channel posts a note there and leaves the card alone" || bad "status --channel: $BO"
+BO=$(bp status done "shipped" --channel Other.Repo/Status)
+printf '%s' "$BO" | grep -q 'post other-repo/status ' \
+  && ok "a --channel named with capitals is lowercased too" || bad "--channel not slugged: $BO"
+mkdir -p "$SNH/dev/handoffs/Old/board"; mkdir -p "$SCRATCH/Old"
+printf '{"channel":"old/status","thread":"msg_O","at":"09:00"}\n' > "$SNH/dev/handoffs/Old/board/proj-cos.json"
+BO=$(cd "$SCRATCH/Old" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" status working "x" --seat proj-cos --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'edit msg_O \[proj-cos\] working · x · [a-z-]* on [^ ]* · ' \
+  && ok "a thread recorded before the card still gets role and machine on it" || bad "old thread card: $BO"
 BO=$(bp checkout)
 printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'label msg_T closed=true' \
   && ok "check-out sets the card to off" || bad "checkout card: $BO"
