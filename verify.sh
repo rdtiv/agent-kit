@@ -350,7 +350,7 @@ printf '%s' "$BO" | grep -q 'post msg_T \[proj-cos\] PR 7 open' \
   && printf '%s' "$BO" | grep -q 'label msg_T state=working' \
   && ok "status replies in the seat's thread and rewrites its card to the line" || bad "status card: $BO"
 BO=$(bp status done "shipped" --channel other/status)
-printf '%s' "$BO" | grep -q 'post other/status \[proj-cos\] shipped .*kind=note' && ! printf '%s' "$BO" | grep -q 'msg_T' \
+printf '%s' "$BO" | grep -q 'post other/status \[proj-cos\] shipped .*kind=note.*from=proj-cos' && ! printf '%s' "$BO" | grep -q 'msg_T' \
   && ok "status on another channel posts a note there and leaves the card alone" || bad "status --channel: $BO"
 BO=$(bp status done "shipped" --channel Other.Repo/Status)
 printf '%s' "$BO" | grep -q 'post other-repo/status ' \
@@ -360,6 +360,10 @@ printf '{"channel":"old/status","thread":"msg_O","at":"09:00"}\n' > "$SNH/dev/ha
 BO=$(cd "$SCRATCH/Old" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" status working "x" --seat proj-cos --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'edit msg_O \[proj-cos\] working · x · [a-z-]* on [^ ]* · ' \
   && ok "a thread recorded before the card still gets role and machine on it" || bad "old thread card: $BO"
+printf '{"channel":"Old/status","thread":"msg_O","at":"09:00"}\n' > "$SNH/dev/handoffs/Old/board/proj-cos.json"
+BO=$(cd "$SCRATCH/Old" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" status working "y" --channel old/status --seat proj-cos --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'edit msg_O ' && ! printf '%s' "$BO" | grep -q 'kind=note' \
+  && ok "a seat's own channel recorded before lowercasing still counts as home" || bad "home channel compare: $BO"
 BO=$(bp checkout)
 printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'label msg_T closed=true' \
   && ok "check-out sets the card to off" || bad "checkout card: $BO"

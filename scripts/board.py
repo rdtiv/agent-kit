@@ -24,7 +24,7 @@ Usage: uv run python ~/.claude/scripts/board.py checkin
 status takes --attach <file>; /handoff attaches the seat's handoff, so fetch-handoff can
 bring the latest copy to a machine that has none (the other Mac). It never overwrites a
 local handoff.
-Options: --channel <path> (default <repo>/status; lowercased, as Board requires), --seat <name> (default: this session's
+Options: --channel <path> (default <repo>/status; lowercased, other characters hyphens, as Board requires), --seat <name> (default: this session's
 seat), --dry-run (print, run nothing)
 
 CLI behaviour relied on, from the Vercel CLI 68.0.0 docs (vercel.com/docs/board/cli-reference)
@@ -269,6 +269,7 @@ def main() -> None:
     # --channel naming another channel than the seat's own posts news there, as a thread of
     # its own; the seat's card and thread stay as they are.
     home = known.get("channel") or f"{channel_slug(project)}/status"
+    home = "/".join(channel_slug(seg) for seg in home.split("/") if seg)
     elsewhere = bool(explicit) and explicit != home
     target = channel if elsewhere else (known.get("thread") or channel)
     if argv[0] == "status":
@@ -281,8 +282,12 @@ def main() -> None:
         if attach and not extra:
             print(f"board: {attach} is not a file, so the post goes without it")
         if elsewhere:
+            # from=, not seat=: a note is not one of that channel's seats, and fetch-handoff and the
+            # briefing look for seat= threads. A handoff attaches only to the seat's own thread.
+            if extra:
+                print(f"board: an attachment goes only on the seat's own thread; the note on {channel} goes without it")
             rc, out = vercel(["post", channel, f"[{seat}] {line}", "--as", seat, "--label", "kind=note",
-                              "--label", f"seat={seat}", *extra], dry)
+                              "--label", f"from={seat}"], dry)
             print(f"board: posted on {channel}" if rc == 0 else f"board: post failed: {out[:300]}")
             return
         # The reply keeps the history and brings the thread up; the card shows the latest line.
