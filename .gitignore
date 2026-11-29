@@ -4,3 +4,4 @@
 # checkouts of this same repo, so leaving them untracked means a `git add -A` on
 # the integration ground stages an entire second copy of the tree.
 .claude/
+__pycache__/

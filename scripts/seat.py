@@ -1,0 +1,90 @@
+"""Print this seat's name, project, handoff path and context figures.
+
+Used by the /handoff and /ready commands so neither has to guess. It finds the
+Claude Code session that ran it by walking up the parent processes to the one
+with a record in ~/.claude/sessions, then reads that session's transcript.
+It writes nothing.
+
+Usage: uv run python ~/.claude/scripts/seat.py [--json]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import WINDOW, find_transcripts, read_transcript  # noqa: E402
+
+HOME = Path.home() / ".claude"
+HANDOFFS = Path.home() / "dev" / "handoffs"
+
+
+def session_record() -> dict | None:
+    """The session record of the nearest ancestor process that is a Claude Code session."""
+    pid = os.getppid()
+    for _ in range(12):
+        rec = HOME / "sessions" / f"{pid}.json"
+        if rec.exists():
+            try:
+                return json.loads(rec.read_text())
+            except ValueError:
+                return None
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not out or out == "0":
+            return None
+        pid = int(out)
+    return None
+
+
+def project_name(cwd: str) -> str:
+    """The main checkout's folder name, so every worktree of a repository shares one project."""
+    r = subprocess.run(
+        ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    )
+    if r.returncode == 0 and r.stdout.strip():
+        common = Path(r.stdout.strip())
+        return (common.parent if common.name == ".git" else common).name
+    return Path(cwd).name
+
+
+def main() -> None:
+    rec = session_record()
+    if not rec:
+        print("error: could not find the Claude Code session that ran this", file=sys.stderr)
+        raise SystemExit(1)
+    name = rec.get("name") if rec.get("nameSource") == "user" else None
+    project = project_name(rec.get("cwd") or os.getcwd())
+    main_t, _ = find_transcripts(rec["sessionId"])
+    t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "effort": None}
+    path = HANDOFFS / project / f"{name}.md" if name else None
+    out = {
+        "seat": name,
+        "session_id": rec["sessionId"],
+        "project": project,
+        "handoff": str(path) if path else None,
+        "handoff_exists": bool(path and path.exists()),
+        "model": t["model"],
+        "effort": t["effort"],
+        "context_tokens": t["context"],
+        "context_percent": round(100 * t["context"] / WINDOW, 1),
+        "turns": t["turns"],
+        "compactions": t["compactions"],
+        "now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+    }
+    if "--json" in sys.argv:
+        print(json.dumps(out, indent=1))
+        return
+    for k, v in out.items():
+        print(f"{k}: {v}")
+    if not name:
+        print("note: this session has no name of its own. Run /rename <seat> first.")
+
+
+if __name__ == "__main__":
+    main()
