@@ -697,8 +697,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const sqlHandoffA = join(sqlHomeA, "dev", "handoffs", "My.App", "sql-dev.md");
       mkdirSync(dirname(sqlHandoffA), { recursive: true });
       writeFileSync(sqlHandoffA, "# SQLite Handoff\nreal backend-local attachment\n", "utf8");
-      const pushSql = await runBoard(sqlHomeA, ["push-handoff", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
-      assert.match(pushSql, /handoff posted/, `SQLite push-handoff failed: ${pushSql}`);
+      const pushSql = await runBoard(sqlHomeA, ["status", "handoff", "sqlite handoff", "--attach", sqlHandoffA, "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      assert.match(pushSql, /handoff posted/, `SQLite handoff status failed: ${pushSql}`);
       const fetchSql = await runBoard(sqlHomeB, ["fetch-handoff", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
       assert.match(fetchSql, /fetched the handoff/, `SQLite fetch-handoff failed: ${fetchSql}`);
       const sqlHandoffB = readFileSync(join(sqlHomeB, "dev", "handoffs", "My.App", "sql-dev.md"), "utf8");
