@@ -253,6 +253,12 @@ function readDirectVercelToken() {
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
       if (typeof parsed?.token === "string" && parsed.token.trim()) {
+        // The CLI refreshes its token only when the CLI itself runs; one past expiresAt
+        // (seconds) is refused with 403 invalidToken, so let `vercel api` answer and refresh.
+        const exp = Number(parsed.expiresAt);
+        if (Number.isFinite(exp) && exp > 0 && exp * 1000 <= Date.now() + 60_000) {
+          continue;
+        }
         return { token: parsed.token.trim(), explicit: false };
       }
     } catch {
@@ -382,6 +388,15 @@ function vercelCliFetch(parsedUrl, init = {}) {
   });
 }
 
+export async function isInvalidToken(res) {
+  try {
+    const body = await res.clone().json();
+    return body?.error?.invalidToken === true;
+  } catch {
+    return false;
+  }
+}
+
 function createVercelFetch({ boardId = null } = {}) {
   let useCli = false;
   return async (input, init = {}) => {
@@ -412,8 +427,9 @@ function createVercelFetch({ boardId = null } = {}) {
           headers.set("authorization", `Bearer ${token}`);
         }
         const res = await globalThis.fetch(input, { ...init, headers });
-        // A DPoP-bound or Keychain-refreshed macOS login returns 401 on plain Bearer.
-        if (res.status !== 401 || explicit) {
+        // A DPoP-bound or Keychain-refreshed macOS login returns 401 on plain Bearer; a token
+        // past its expiry returns 403 {"error":{"invalidToken":true}} (seen 2026-11-30).
+        if (explicit || !(res.status === 401 || (res.status === 403 && (await isInvalidToken(res))))) {
           return res;
         }
         await res.body?.cancel().catch(() => {});
@@ -480,6 +496,46 @@ function errMsg(err) {
   const msg = err.message || String(err);
   const hint = err.hint ? ` (${err.hint})` : "";
   return `${msg}${hint}`.slice(0, 260);
+}
+
+/** A card started on an earlier local day: the channel lists threads by when they started,
+ * so a seat that kept one card across days sinks out of view. It moves to a fresh card. */
+export function startedBeforeToday(msg, now = new Date()) {
+  const ms = tsMs(msg?.createdAt);
+  if (!Number.isFinite(ms)) return false;
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return ms < startOfToday;
+}
+
+/** Scan the earlier cards for their newest handoff; null when the scan is incomplete, and then
+ * the seat keeps its open card. rollOverToFreshCard posts the fresh card carrying that handoff,
+ * then closes the earlier ones. It returns the new message and throws when the post fails. */
+async function scanEarlierCards(b, earlier, seat) {
+  const scan = await findLatestHandoffForThreads(b, earlier, seat);
+  if (scan.incomplete) {
+    // Never post a second card when the earlier ones can't be closed safely.
+    console.log("board: could not inspect the earlier cards for handoffs; keeping the open card");
+    return null;
+  }
+  return scan;
+}
+
+async function rollOverToFreshCard(client, channel, seat, me, earlier, scan, post) {
+  const labels = { ...post.labels };
+  if (scan.best && !labels.handoff_att) {
+    labels.handoff_att = scan.best.attId;
+    labels.handoff_at = scan.best.when || new Date().toISOString();
+  }
+  const msg = await client.post(channel, { ...post, labels });
+  const settled = await Promise.allSettled(
+    earlier.flatMap((t) => [
+      client.label(t.message.id, { set: { state: "off", closed: "true" } }),
+      client.edit(t.message.id, cardText(seat, "off", "continued in a fresh card", me)),
+    ]),
+  );
+  const failed = settled.find((r) => r.status === "rejected");
+  if (failed) console.log(`board: could not close an earlier card: ${errMsg(failed.reason)}`);
+  return msg;
 }
 
 function isOpenSeatThread(t, seat) {
@@ -745,6 +801,7 @@ async function cmdCheckin(ctx) {
 
   if (dry) {
     console.log(`would lookup open thread in ${channel} for seat=${seat}`);
+    console.log("would post a fresh card instead if the open one started on an earlier day");
     console.log(
       `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}`,
     );
@@ -761,10 +818,34 @@ async function cmdCheckin(ctx) {
     console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
     return;
   }
-  const openThreads = lookup.threads;
+  const today = lookup.threads.filter((t) => !startedBeforeToday(t.message));
+  const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
+  // Today's card is reused, and any earlier ones close as duplicates; with none from
+  // today, the seat moves to a fresh card so it shows where new threads do.
+  let openThreads = today.length > 0 ? [...today, ...earlier] : [];
   let threadId = null;
+  let scan = null;
+  if (openThreads.length === 0 && earlier.length > 0) {
+    scan = await scanEarlierCards(b, earlier, seat);
+    if (!scan) openThreads = earlier;
+  }
 
-  if (openThreads.length > 0) {
+  if (openThreads.length === 0 && earlier.length > 0) {
+    try {
+      const msg = await rollOverToFreshCard(client, channel, seat, me, earlier, scan, {
+        text,
+        labels: { state: "working", seat, machine },
+      });
+      threadId = msg?.id || null;
+      if (threadId) {
+        writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
+      }
+      console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
+    } catch (err) {
+      console.log(`board: check-in failed: ${errMsg(err)}`);
+      return;
+    }
+  } else if (openThreads.length > 0) {
     // Reuse the newest open thread (works seamlessly across Mini <-> Air and restarts).
     const primaryThread = openThreads[0];
     const primary = primaryThread.message;
@@ -909,6 +990,7 @@ async function cmdStatus(ctx) {
     if (attachFile) console.log(`would upload ${attachFile}`);
     if (threadId) {
       console.log(`would reply ${threadId} [${seat}] ${line} --as ${profile}${opts.noSync ? " --no-sync" : ""}`);
+      if (state !== "off") console.log("would post a fresh card instead if that card started on an earlier day");
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       const labelKeys = [];
       if (known.state !== state) labelKeys.push(`state=${state}`);
@@ -959,6 +1041,29 @@ async function cmdStatus(ctx) {
     return;
   }
 
+  let rollFrom = null;
+  let rollScan = null;
+  if (threadId && state !== "off") {
+    const liveRoot = lookup.threads.find((t) => t.message.id === threadId)?.message;
+    if (liveRoot && startedBeforeToday(liveRoot)) {
+      const todayCard = lookup.threads.find((t) => !startedBeforeToday(t.message))?.message;
+      if (todayCard) {
+        // Another Mac already started today's card: post there.
+        threadId = todayCard.id;
+        prevState = todayCard.labels?.state || null;
+        remoteMachine = todayCard.labels?.machine || null;
+      } else {
+        const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
+        rollScan = await scanEarlierCards(b, earlier, seat);
+        if (rollScan) {
+          rollFrom = earlier;
+          threadId = null;
+          info.machine = machine;
+        }
+      }
+    }
+  }
+
   const liveCard = cardText(seat, state, line, info);
 
   let uploaded = null;
@@ -980,13 +1085,16 @@ async function cmdStatus(ctx) {
       labels.handoff_at = new Date().toISOString();
     }
     try {
-      const msg = await client.post(home, {
+      const post = {
         text: liveCard,
         labels,
         ...(uploaded ? { attachments: [uploaded.id] } : {}),
         ...(opts.id ? { id: opts.id } : {}),
         ...(opts.noSync ? { noSync: true } : {}),
-      });
+      };
+      const msg = rollFrom
+        ? await rollOverToFreshCard(client, home, seat, info, rollFrom, rollScan, post)
+        : await client.post(home, post);
       if (msg?.id) {
         writeThreadFile(tf, {
           channel: home,

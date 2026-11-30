@@ -30,7 +30,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, "..");
 const BOARD_MJS = join(REPO_DIR, "scripts", "board.mjs");
 
-const { parseVercelBoardUrl, parseRawHttpResponse } = await import(pathToFileURL(BOARD_MJS).href);
+const { parseVercelBoardUrl, parseRawHttpResponse, startedBeforeToday, isInvalidToken } = await import(pathToFileURL(BOARD_MJS).href);
 
 function createMockBoardServer() {
   let nextMsg = 1;
@@ -648,6 +648,128 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const scopeIdx = argv.indexOf("--scope");
       assert.ok(scopeIdx !== -1 && argv[scopeIdx + 1] === "team_example", `missing --scope team_example in ${JSON.stringify(argv)}`);
     }
+  });
+
+  // 17b. An expired auth.json token is never sent: the CLI answers (and refreshes it).
+  const expiredHome = join(scratch, "home-expired");
+  mkdirSync(join(expiredHome, "xdg", "com.vercel.cli"), { recursive: true });
+  writeFileSync(
+    join(expiredHome, "xdg", "com.vercel.cli", "auth.json"),
+    JSON.stringify({ token: "stale-token", expiresAt: Math.floor(Date.now() / 1000) - 60 }),
+    "utf8",
+  );
+  const cliCallsBefore = readFileSync(fakeCliLog, "utf8").trim().split("\n").length;
+  const outExpired = await runBoard(
+    expiredHome,
+    ["read", "--channel", "demo/status"],
+    {
+      BOARD_URL: "https://api.vercel.com/v1/messageboard/boards/brd_example?teamId=team_example",
+      BOARD_TOKEN: "",
+      VERCEL_AUTH_TOKEN: "",
+      VERCEL_OIDC_TOKEN: "",
+      XDG_DATA_HOME: join(expiredHome, "xdg"),
+      AGENT_KIT_VERCEL_CLI: fakeVercelBin,
+    },
+  );
+  const invalid403 = await isInvalidToken(
+    new Response(JSON.stringify({ error: { code: "forbidden", message: "Not authorized", invalidToken: true } }), { status: 403 }),
+  );
+  const plain403 = await isInvalidToken(
+    new Response(JSON.stringify({ error: { code: "forbidden", message: "the operation is not authorized" } }), { status: 403 }),
+  );
+  check("an expired token goes through the CLI, and a 403 invalidToken counts as a login problem", () => {
+    assert.match(outExpired, /no threads on demo\/status/);
+    const after = readFileSync(fakeCliLog, "utf8").trim().split("\n").length;
+    assert.ok(after > cliCallsBefore, "expected the CLI to answer for an expired token");
+    assert.equal(invalid403, true);
+    assert.equal(plain403, false);
+  });
+
+  // 17c. A card started on an earlier day moves to a fresh card, at check-in and at status.
+  const yesterday = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+  const dayAtt = mock.seedAttachment("day-dev.md", "# day-dev handoff\n");
+  const oldDev = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-dev] working · from yesterday",
+    labels: { state: "working", seat: "day-dev", machine: "m1", handoff_att: dayAtt.id, handoff_at: yesterday },
+  });
+  oldDev.createdAt = yesterday;
+  const homeDay = join(scratch, "home-day");
+  mkdirSync(homeDay, { recursive: true });
+  const outDay = await runBoard(homeDay, ["checkin", "--seat", "day-dev", "--project", "My.App", "--role", "dev"]);
+  check("check-in moves a card from an earlier day to a fresh one and carries its handoff", () => {
+    assert.equal(startedBeforeToday({ createdAt: yesterday }), true);
+    assert.equal(startedBeforeToday({ createdAt: new Date().toISOString() }), false);
+    assert.match(outDay, /a fresh card for today/);
+    const fresh = [...mock.messages.values()].find((m) => !m.re && m.labels?.seat === "day-dev" && m.id !== oldDev.id);
+    assert.ok(fresh, "expected a fresh card");
+    assert.equal(fresh.labels.state, "working");
+    assert.equal(fresh.labels.handoff_att, dayAtt.id);
+    const old = mock.messages.get(oldDev.id);
+    assert.equal(old.labels.closed, "true");
+    assert.equal(old.labels.state, "off");
+    assert.match(old.text, /continued in a fresh card/);
+  });
+
+  const oldUx = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-ux] working · from yesterday",
+    labels: { state: "working", seat: "day-ux", machine: "m1" },
+  });
+  oldUx.createdAt = yesterday;
+  const homeDay2 = join(scratch, "home-day2");
+  const dayTf = join(homeDay2, "dev", "handoffs", "My.App", "board", "day-ux.json");
+  mkdirSync(dirname(dayTf), { recursive: true });
+  writeFileSync(dayTf, JSON.stringify({ channel: "my-app/status", thread: oldUx.id, at: "09:00", role: "lead", machine: "m1", state: "working" }), "utf8");
+  const outUx = await runBoard(homeDay2, ["status", "working", "first line today", "--seat", "day-ux", "--project", "My.App", "--role", "lead"]);
+  check("status on a card from an earlier day posts a fresh card and closes the old one", () => {
+    assert.match(outUx, /working posted/);
+    const fresh = [...mock.messages.values()].find((m) => !m.re && m.labels?.seat === "day-ux" && m.id !== oldUx.id);
+    assert.ok(fresh, "expected a fresh card");
+    assert.match(fresh.text, /first line today/);
+    assert.equal(mock.messages.get(oldUx.id).labels.closed, "true");
+    assert.equal(JSON.parse(readFileSync(dayTf, "utf8")).thread, fresh.id);
+  });
+
+  // 17d. status off on an earlier-day card does not post a fresh card.
+  const oldOff = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-off] working · from yesterday",
+    labels: { state: "working", seat: "day-off", machine: "m1" },
+  });
+  oldOff.createdAt = yesterday;
+  const homeOff = join(scratch, "home-off");
+  const offTf = join(homeOff, "dev", "handoffs", "My.App", "board", "day-off.json");
+  mkdirSync(dirname(offTf), { recursive: true });
+  writeFileSync(offTf, JSON.stringify({ channel: "my-app/status", thread: oldOff.id, at: "09:00", role: "dev", machine: "m1", state: "working" }), "utf8");
+  await runBoard(homeOff, ["status", "off", "leaving", "--seat", "day-off", "--project", "My.App", "--role", "dev"]);
+  check("status off on a card from an earlier day posts no fresh card", () => {
+    const roots = [...mock.messages.values()].filter((m) => !m.re && m.labels?.seat === "day-off");
+    assert.equal(roots.length, 1);
+  });
+
+  // 17e. A stale cache pointing at yesterday's card posts to today's card when one is open.
+  const oldTwin = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-twin] working · from yesterday",
+    labels: { state: "working", seat: "day-twin", machine: "m1" },
+  });
+  oldTwin.createdAt = yesterday;
+  const todayTwin = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-twin] working · today, other Mac",
+    labels: { state: "working", seat: "day-twin", machine: "m2" },
+  });
+  const homeTwin = join(scratch, "home-twin");
+  const twinTf = join(homeTwin, "dev", "handoffs", "My.App", "board", "day-twin.json");
+  mkdirSync(dirname(twinTf), { recursive: true });
+  writeFileSync(twinTf, JSON.stringify({ channel: "my-app/status", thread: oldTwin.id, at: "09:00", role: "dev", machine: "m1", state: "working" }), "utf8");
+  await runBoard(homeTwin, ["status", "working", "posting today", "--seat", "day-twin", "--project", "My.App", "--role", "dev"]);
+  check("status with a stale cache posts to today's open card instead of starting another", () => {
+    const roots = [...mock.messages.values()].filter((m) => !m.re && m.labels?.seat === "day-twin");
+    assert.equal(roots.length, 2, "no third card");
+    assert.match(mock.messages.get(todayTwin.id).text, /posting today/);
+    assert.equal(JSON.parse(readFileSync(twinTf, "utf8")).thread, todayTwin.id);
   });
 
   // 18. Fail-open: unreachable board still exits 0.
