@@ -257,7 +257,7 @@ function readDirectVercelToken() {
         // (seconds) is refused with 403 invalidToken, so let `vercel api` answer and refresh.
         const exp = Number(parsed.expiresAt);
         if (Number.isFinite(exp) && exp > 0 && exp * 1000 <= Date.now() + 60_000) {
-          return { token: null, explicit: false };
+          continue;
         }
         return { token: parsed.token.trim(), explicit: false };
       }
@@ -507,20 +507,26 @@ export function startedBeforeToday(msg, now = new Date()) {
   return ms < startOfToday;
 }
 
-/** Post the seat's fresh card, carrying the newest handoff pointer from its earlier cards,
- * then close those. Returns the new message; throws when the post fails. */
-async function rollOverToFreshCard(b, client, channel, seat, me, earlier, post) {
+/** Scan the earlier cards for their newest handoff; null when the scan is incomplete, and then
+ * the seat keeps its open card. rollOverToFreshCard posts the fresh card carrying that handoff,
+ * then closes the earlier ones. It returns the new message and throws when the post fails. */
+async function scanEarlierCards(b, earlier, seat) {
   const scan = await findLatestHandoffForThreads(b, earlier, seat);
+  if (scan.incomplete) {
+    // Never post a second card when the earlier ones can't be closed safely.
+    console.log("board: could not inspect the earlier cards for handoffs; keeping the open card");
+    return null;
+  }
+  return scan;
+}
+
+async function rollOverToFreshCard(client, channel, seat, me, earlier, scan, post) {
   const labels = { ...post.labels };
-  if (!scan.incomplete && scan.best && !labels.handoff_att) {
+  if (scan.best && !labels.handoff_att) {
     labels.handoff_att = scan.best.attId;
     labels.handoff_at = scan.best.when || new Date().toISOString();
   }
   const msg = await client.post(channel, { ...post, labels });
-  if (scan.incomplete) {
-    console.log("board: could not inspect the earlier cards for handoffs; leaving them open");
-    return msg;
-  }
   const settled = await Promise.allSettled(
     earlier.flatMap((t) => [
       client.label(t.message.id, { set: { state: "off", closed: "true" } }),
@@ -795,6 +801,7 @@ async function cmdCheckin(ctx) {
 
   if (dry) {
     console.log(`would lookup open thread in ${channel} for seat=${seat}`);
+    console.log("would post a fresh card instead if the open one started on an earlier day");
     console.log(
       `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}`,
     );
@@ -815,12 +822,17 @@ async function cmdCheckin(ctx) {
   const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
   // Today's card is reused, and any earlier ones close as duplicates; with none from
   // today, the seat moves to a fresh card so it shows where new threads do.
-  const openThreads = today.length > 0 ? [...today, ...earlier] : [];
+  let openThreads = today.length > 0 ? [...today, ...earlier] : [];
   let threadId = null;
+  let scan = null;
+  if (openThreads.length === 0 && earlier.length > 0) {
+    scan = await scanEarlierCards(b, earlier, seat);
+    if (!scan) openThreads = earlier;
+  }
 
   if (openThreads.length === 0 && earlier.length > 0) {
     try {
-      const msg = await rollOverToFreshCard(b, client, channel, seat, me, earlier, {
+      const msg = await rollOverToFreshCard(client, channel, seat, me, earlier, scan, {
         text,
         labels: { state: "working", seat, machine },
       });
@@ -978,6 +990,7 @@ async function cmdStatus(ctx) {
     if (attachFile) console.log(`would upload ${attachFile}`);
     if (threadId) {
       console.log(`would reply ${threadId} [${seat}] ${line} --as ${profile}${opts.noSync ? " --no-sync" : ""}`);
+      if (state !== "off") console.log("would post a fresh card instead if that card started on an earlier day");
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       const labelKeys = [];
       if (known.state !== state) labelKeys.push(`state=${state}`);
@@ -1029,12 +1042,25 @@ async function cmdStatus(ctx) {
   }
 
   let rollFrom = null;
-  if (threadId) {
+  let rollScan = null;
+  if (threadId && state !== "off") {
     const liveRoot = lookup.threads.find((t) => t.message.id === threadId)?.message;
     if (liveRoot && startedBeforeToday(liveRoot)) {
-      rollFrom = lookup.threads.filter((t) => startedBeforeToday(t.message));
-      threadId = null;
-      info.machine = machine;
+      const todayCard = lookup.threads.find((t) => !startedBeforeToday(t.message))?.message;
+      if (todayCard) {
+        // Another Mac already started today's card: post there.
+        threadId = todayCard.id;
+        prevState = todayCard.labels?.state || null;
+        remoteMachine = todayCard.labels?.machine || null;
+      } else {
+        const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
+        rollScan = await scanEarlierCards(b, earlier, seat);
+        if (rollScan) {
+          rollFrom = earlier;
+          threadId = null;
+          info.machine = machine;
+        }
+      }
     }
   }
 
@@ -1067,7 +1093,7 @@ async function cmdStatus(ctx) {
         ...(opts.noSync ? { noSync: true } : {}),
       };
       const msg = rollFrom
-        ? await rollOverToFreshCard(b, client, home, seat, info, rollFrom, post)
+        ? await rollOverToFreshCard(client, home, seat, info, rollFrom, rollScan, post)
         : await client.post(home, post);
       if (msg?.id) {
         writeThreadFile(tf, {

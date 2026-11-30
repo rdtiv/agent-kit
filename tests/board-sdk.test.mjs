@@ -731,6 +731,47 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     assert.equal(JSON.parse(readFileSync(dayTf, "utf8")).thread, fresh.id);
   });
 
+  // 17d. status off on an earlier-day card does not post a fresh card.
+  const oldOff = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-off] working · from yesterday",
+    labels: { state: "working", seat: "day-off", machine: "m1" },
+  });
+  oldOff.createdAt = yesterday;
+  const homeOff = join(scratch, "home-off");
+  const offTf = join(homeOff, "dev", "handoffs", "My.App", "board", "day-off.json");
+  mkdirSync(dirname(offTf), { recursive: true });
+  writeFileSync(offTf, JSON.stringify({ channel: "my-app/status", thread: oldOff.id, at: "09:00", role: "dev", machine: "m1", state: "working" }), "utf8");
+  await runBoard(homeOff, ["status", "off", "leaving", "--seat", "day-off", "--project", "My.App", "--role", "dev"]);
+  check("status off on a card from an earlier day posts no fresh card", () => {
+    const roots = [...mock.messages.values()].filter((m) => !m.re && m.labels?.seat === "day-off");
+    assert.equal(roots.length, 1);
+  });
+
+  // 17e. A stale cache pointing at yesterday's card posts to today's card when one is open.
+  const oldTwin = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-twin] working · from yesterday",
+    labels: { state: "working", seat: "day-twin", machine: "m1" },
+  });
+  oldTwin.createdAt = yesterday;
+  const todayTwin = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[day-twin] working · today, other Mac",
+    labels: { state: "working", seat: "day-twin", machine: "m2" },
+  });
+  const homeTwin = join(scratch, "home-twin");
+  const twinTf = join(homeTwin, "dev", "handoffs", "My.App", "board", "day-twin.json");
+  mkdirSync(dirname(twinTf), { recursive: true });
+  writeFileSync(twinTf, JSON.stringify({ channel: "my-app/status", thread: oldTwin.id, at: "09:00", role: "dev", machine: "m1", state: "working" }), "utf8");
+  await runBoard(homeTwin, ["status", "working", "posting today", "--seat", "day-twin", "--project", "My.App", "--role", "dev"]);
+  check("status with a stale cache posts to today's open card instead of starting another", () => {
+    const roots = [...mock.messages.values()].filter((m) => !m.re && m.labels?.seat === "day-twin");
+    assert.equal(roots.length, 2, "no third card");
+    assert.match(mock.messages.get(todayTwin.id).text, /posting today/);
+    assert.equal(JSON.parse(readFileSync(twinTf, "utf8")).thread, todayTwin.id);
+  });
+
   // 18. Fail-open: unreachable board still exits 0.
   const { stdout: unreachableOut } = await execFileAsync(
     "node",
