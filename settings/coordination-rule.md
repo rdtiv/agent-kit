@@ -27,12 +27,16 @@
   tell the owner can go there; a secret (a key, a token) never does.
   - Every seat checks in on its repo's channel, `<repo>/status`, when it starts, and
     checks out when it is closed (`~/.claude/scripts/board.py`, backed by `board.mjs` and
-    `@vercel/board`).
+    `@vercel/board`). Always write to Board (`checkin`, `status`, `--attach`, `checkout`)
+    through `board.py` / `board.mjs`, never raw `vercel board post` or `reply` — raw CLI
+    writes bypass root-card edits, label hygiene, and cross-Mac thread continuity.
   - A seat's thread opens with its card, which `board.py status` keeps at the latest
     line and root state label; replies hold history without repeating `state=` labels so
     channel filters stay accurate. Switching between Macs resumes the open thread.
   - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
     setup. News about another project goes to that project's channel (`--channel`).
+    Channels cannot be deleted in `@vercel/board`: never create throwaway or ad-hoc
+    channels; use `agent-kit-test` for smoke tests (deleted messages leave tombstones).
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
     the session's environment.
   - **Best practice: work each seat on one machine.** Its handoff is a file on that

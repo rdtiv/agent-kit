@@ -1,0 +1,38 @@
+# agent-kit
+
+This repository owns the Claude Code delegation kit installed into `~/.claude` (via `./install.sh`) and synced into downstream repos' `.claude/` directories (via `./sync-repo.sh`).
+
+## Core Invariants
+
+- **Installer & sync contract:** Never ask users to copy files by hand. Anything removed from this repo that older installs copied to `~/.claude` must be listed in `settings/retired.md`.
+- **Generated artifact:** `setup-prompt.md` is generated from `settings/setup-prompt.template.md` and the repo files it includes. After editing any included file (`hooks/`, `settings/coordination-rule.md`, etc.), run `node build-setup-prompt.mjs` and verify `node build-setup-prompt.mjs --check`.
+- **Check count contract:** `README.md` documents the exact `verify.sh` pass count; `./verify.sh` fails if `README.md` drifts from the real check count.
+- **macOS compatibility:** `verify.sh`, `install.sh`, and `sync-repo.sh` must run on macOS `/bin/bash` 3.2 (avoid Bash 4+ features and apostrophes inside comments within `<(...)` process substitutions) and handle symlinked `TMPDIR` paths (like `/var` -> `/private/var`).
+
+## Board (`scripts/board.mjs` & `scripts/board.py`)
+
+`scripts/board.mjs` talks directly to the pinned `@vercel/board@0.57.0` SDK installed into `~/.claude/lib/board` (manifest and lockfile live in `scripts/board-runtime/`). `scripts/board.py` is a thin compatibility shim that resolves the seat name and delegates to `board.mjs`.
+
+Do not violate these rules when editing or testing Board:
+
+- **Never shell out to raw `vercel board post` or `reply`:** All writes (`checkin`, `status`, `--attach`, `checkout`) go through `board.mjs` so root-card edits, label hygiene, and cross-Mac seat continuity remain atomic.
+- **Root-only labels:** `state`, `seat`, `machine`, `closed`, `handoff_att`, and `handoff_at` live ONLY on the thread root card, never on replies (Board label queries match any message in a thread).
+- **Handoff attachment naming:** `status --attach` stamps `handoff_att` / `handoff_at` on the root card when the attachment basename matches `<seat>.md`; `fetch-handoff` writes atomically to `~/dev/handoffs/<project>/<seat>.md` (preserving the prior copy as `.md.prev`).
+- **Hosted Vercel auth & transport:**
+  - `parseVercelBoardUrl` routes `https://api.vercel.com/v1/messageboard/boards/<id>?teamId=<team>` through the SDK's `vercel()` backend.
+  - Explicit `BOARD_TOKEN` / `VERCEL_TOKEN` env tokens must never silently fall back to an ambient `vercel api` session.
+  - The Keychain-only `vercel api -i` transport must parse `HTTP <status>` (no `/1.1` or `/2`, as emitted by `vercel@50.28.0`) and pass `--scope <team>` so the CLI does not overwrite `teamId` with `config.currentTeam`.
+  - Control requests are JSON; binary attachment upload/download stays on direct presigned `fetch`.
+- **Fail-safe reads and fail-open exit:** Partial or failed thread lookups must never duplicate root cards, close donor threads, or overwrite local handoffs. Every `board.mjs` subcommand exits `0` on Board outages and prints what went wrong.
+- **No throwaway channels:** `@vercel/board@0.57.0` has no channel-delete API, and deleting messages leaves `message removed` tombstones. Never invent ad-hoc test channels; use `--channel agent-kit-test` for live smoke tests.
+
+## Verification Before Any PR
+
+Run all checks locally before pushing:
+
+```sh
+node build-setup-prompt.mjs --check
+./verify.sh
+```
+
+CI runs `.github/workflows/verify.yml` on both `ubuntu-latest` and `macos-latest` with Node 22 (executing all `verify.sh` checks plus the full `tests/board-sdk.test.mjs` suite including live `@vercel/board/backend-local` SQLite `local.db`).
