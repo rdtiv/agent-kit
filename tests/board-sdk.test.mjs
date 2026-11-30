@@ -666,7 +666,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     });
 
     const localHttp = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://127.0.0.1");
+      const url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
       const bodyChunks = [];
       for await (const c of req) bodyChunks.push(c);
       const rawBody = Buffer.concat(bodyChunks);
@@ -698,7 +698,9 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       mkdirSync(dirname(sqlHandoffA), { recursive: true });
       writeFileSync(sqlHandoffA, "# SQLite Handoff\nreal backend-local attachment\n", "utf8");
       const pushSql = await runBoard(sqlHomeA, ["push-handoff", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      assert.match(pushSql, /handoff posted/, `SQLite push-handoff failed: ${pushSql}`);
       const fetchSql = await runBoard(sqlHomeB, ["fetch-handoff", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
+      assert.match(fetchSql, /fetched the handoff/, `SQLite fetch-handoff failed: ${fetchSql}`);
       const sqlHandoffB = readFileSync(join(sqlHomeB, "dev", "handoffs", "My.App", "sql-dev.md"), "utf8");
 
       await runBoard(sqlHomeB, ["checkout", "done", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
