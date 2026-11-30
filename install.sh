@@ -22,6 +22,31 @@ cp "$DIR"/commands/*.md "$HOME/.claude/commands/"
 find "$DIR/scripts" -maxdepth 1 -type f -exec cp {} "$HOME/.claude/scripts/" \;
 chmod +x "$HOME"/.claude/scripts/* 2>/dev/null || true
 
+# Board SDK runtime: install pinned @vercel/board into ~/.claude/lib/board when the
+# lockfile changes (skipped when AGENT_KIT_SKIP_NPM=1, e.g. scratch HOME tests).
+if [ -f "$DIR/scripts/board-runtime/package.json" ]; then
+  BOARD_LIB="$HOME/.claude/lib/board"
+  mkdir -p "$BOARD_LIB"
+  cp -f "$DIR/scripts/board-runtime/package.json" "$BOARD_LIB/package.json"
+  cp -f "$DIR/scripts/board-runtime/package-lock.json" "$BOARD_LIB/package-lock.json"
+  if [ -z "${AGENT_KIT_SKIP_NPM:-}" ]; then
+    want_hash="$(shasum -a 256 "$BOARD_LIB/package-lock.json" | awk '{print $1}')"
+    have_hash="$(cat "$BOARD_LIB/.lock.sha256" 2>/dev/null || true)"
+    if [ "$want_hash" != "$have_hash" ] || [ ! -d "$BOARD_LIB/node_modules/@vercel/board" ]; then
+      if command -v npm >/dev/null 2>&1; then
+        echo "installing @vercel/board runtime into ~/.claude/lib/board..."
+        if (cd "$BOARD_LIB" && npm ci --omit=dev --no-audit --no-fund --silent); then
+          printf '%s\n' "$want_hash" > "$BOARD_LIB/.lock.sha256"
+        else
+          echo "  ! npm ci failed for ~/.claude/lib/board (offline?); run 'cd ~/.claude/lib/board && npm ci --omit=dev' when online."
+        fi
+      else
+        echo "  ! npm not found on PATH; ~/.claude/lib/board was not installed (board.mjs needs @vercel/board)."
+      fi
+    fi
+  fi
+fi
+
 # workflows/ holds dynamic-workflow scripts the harness DISCOVERS by name and runs
 # itself — no chmod, it reads them rather than executing them.
 #
@@ -109,6 +134,8 @@ fi
 for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/hooks/after-compaction.mjs" \
          "$HOME/.claude/hooks/board-reminder.mjs" \
+         "$HOME/.claude/scripts/board.mjs" \
+         "$HOME/.claude/scripts/board.py" \
          "$HOME/.claude/rules/agent-kit-coordination.md" \
          "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }

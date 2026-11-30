@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import HOME, WINDOW, alive, find_transcripts, read_transcript  # noqa: E402
+from fleet import HOME, WINDOW, alive, find_transcripts, read_transcript, window_for  # noqa: E402
 from seat import HANDOFFS, live_sessions, project_name, seat_name, session_record  # noqa: E402
 
 FULL = 90.0  # percent of the window at which a seat should already have been cleared
@@ -82,7 +82,7 @@ def seats(project: str) -> list[dict]:
         rows.append({
             "id": s["sessionId"], "name": name, "status": s.get("status"),
             "model": (t["model"] or "-").replace("claude-", ""),
-            "context": t["context"], "pct": round(100 * t["context"] / WINDOW, 1),
+            "context": t["context"], "pct": round(100 * t["context"] / window_for(t["model"]), 1),
             "compactions": t["compactions"], "turns": t["turns"], "subagents": len(subs),
             "last": t["last"],
             "handoff": datetime.fromtimestamp(handoff.stat().st_mtime).astimezone() if handoff.exists() else None,
@@ -158,7 +158,7 @@ def main() -> None:
     print(f"last briefing: {clock(last_at, now) if last_at else 'none recorded'}")
     print(f"covering: since {clock(since, now)}" + ("" if last_at and since == last_at else " (midnight)"))
 
-    print("\nSEATS (live sessions in this project; the window is taken as 1,000,000 tokens)")
+    print("\nSEATS (live sessions in this project; window is per model: 1,000,000 for Opus/Sonnet/Fable 5, 200,000 for Haiku/legacy)")
     print(f"{'seat':22} {'state':6} {'model':10} {'now %':>6} {'then %':>7} {'per hour':>9} {'full in':>8} {'cmp':>4} {'last active':>12} {'handoff written':>16}  ask")
     then = (last or {}).get("seats", {})
     hours = (now - last_at).total_seconds() / 3600 if last_at else 0

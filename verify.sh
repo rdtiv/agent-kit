@@ -24,7 +24,7 @@ trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------
 section "syntax"
-for f in "$DIR"/hooks/*.mjs "$DIR"/settings/*.mjs "$DIR"/build-setup-prompt.mjs; do
+for f in "$DIR"/hooks/*.mjs "$DIR"/settings/*.mjs "$DIR"/scripts/*.mjs "$DIR"/tests/*.mjs "$DIR"/build-setup-prompt.mjs; do
   [ -f "$f" ] || continue
   if node --check "$f" > "$SCRATCH/syn.log" 2>&1; then
     ok "node --check $(basename "$f")"
@@ -69,6 +69,11 @@ gg "allow status"                    allow "$R" 'git status'
 gg "allow log"                       allow "$R" 'git log --oneline -5'
 gg "allow destructive-in-a-string"   allow "$R" 'echo "git reset --hard"'
 gg "allow non-git"                   allow "$R" 'rm -rf build'
+gg "allow status on restore.py path" allow "$R" 'git status src/restore.py'
+gg "allow clean -ndf dry-run"        allow "$R" 'git clean -ndf'
+gg "allow cd worktree && reset"      allow "$R" "cd $W && git reset --hard"
+gg "deny  cd worktree then main"     deny  "$R" "cd $W && cd $R && git reset --hard"
+gg "allow heredoc with git reset"    allow "$R" $'cat <<\'EOF\'\ngit reset --hard\nEOF'
 
 # ---------------------------------------------------------------------------
 
@@ -90,9 +95,10 @@ section "deletion is complete (orchestrate.md, session-protocol.sh)"
 hit=0
 while IFS= read -r -d '' f; do
   # settings/merge-hook.mjs keeps the marker string to strip the settings entry;
-  # settings/retired.md IS the manifest and exists to name retired paths.
+  # settings/retired.md IS the manifest and exists to name retired paths;
+  # verify.sh itself contains this check and its test fixtures.
   case "$f" in
-    "$DIR/settings/merge-hook.mjs"|"$DIR/settings/retired.md") continue ;;
+    "$DIR/settings/merge-hook.mjs"|"$DIR/settings/retired.md"|"$DIR/verify.sh") continue ;;
   esac
   if grep -qiE 'orchestrate|session-protocol' "$f"; then
     bad "deletion incomplete — $f still mentions orchestrate/session-protocol"
@@ -180,7 +186,7 @@ else
   # Every scripts/ path the charters, commands or rule tell you to run must ship. Scoped to
   # `scripts/<name>` references — a passing mention of another file (verify.sh,
   # say) is prose, not an invocation of something that has to travel.
-  refs=$(cat "$DIR"/charters/*.md "$DIR"/commands/*.md "$DIR/settings/coordination-rule.md" | grep -oE 'scripts/[A-Za-z0-9_.-]+\.(sh|py)' | sort -u)
+  refs=$(cat "$DIR"/charters/*.md "$DIR"/commands/*.md "$DIR/settings/coordination-rule.md" | grep -oE 'scripts/[A-Za-z0-9_.-]+\.(sh|py|mjs)' | sort -u)
   if [ -z "$refs" ]; then
     bad "nothing references a scripts/ path — the worktree check is undocumented"
   else
@@ -335,63 +341,128 @@ BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scrip
 printf '%s' "$BO" | grep -q 'checkin' && ok "board.py prints its usage" || bad "board.py usage missing: $BO"
 BO=$(cd "$SCRATCH" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1); rc=$?
 [ $rc -eq 0 ] && ok "board.py never fails a seat's start (exit 0)" || bad "board.py exited $rc"
-printf '%s' "$BO" | grep -q 'channels create .*/status' && printf '%s' "$BO" | grep -q 'post .*checked in.*--as proj-cos' \
-  && ok "check-in makes the channel, then posts as the seat" || bad "check-in dry run: $BO"
+printf '%s' "$BO" | grep -q 'would lookup open thread in .*/status' && printf '%s' "$BO" | grep -q 'would post .*checked in.*--as proj-cos' && ! printf '%s' "$BO" | grep -q 'channels create' \
+  && ok "check-in looks up existing open thread and posts directly (no channels create)" || bad "check-in dry run: $BO"
 mkdir -p "$SCRATCH/My.Repo"
 BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" checkin --seat proj-cos --dry-run 2>&1)
-printf '%s' "$BO" | grep -q 'channels create my-repo/status' \
+printf '%s' "$BO" | grep -q 'would post my-repo/status ' \
   && ok "a repo named with capitals or dots gets a channel Board accepts" || bad "channel not slugged: $BO"
 mkdir -p "$SNH/dev/handoffs/My.Repo/board"
 printf '{"channel":"my-repo/status","thread":"msg_T","at":"09:00","role":"cos","machine":"m1"}\n' > "$SNH/dev/handoffs/My.Repo/board/proj-cos.json"
 bp() { (cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" "$@" --seat proj-cos --dry-run 2>&1); }
 BO=$(bp status working "PR 7 open")
-printf '%s' "$BO" | grep -q 'post msg_T \[proj-cos\] PR 7 open' \
-  && printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] working · PR 7 open · cos on m1 · ' \
-  && printf '%s' "$BO" | grep -q 'label msg_T state=working' \
+printf '%s' "$BO" | grep -q 'would reply msg_T \[proj-cos\] PR 7 open' \
+  && printf '%s' "$BO" | grep -q 'would edit msg_T \[proj-cos\] working · PR 7 open · cos on m1 · ' \
+  && printf '%s' "$BO" | grep -q 'would label msg_T state=working' \
   && ok "status replies in the seat's thread and rewrites its card to the line" || bad "status card: $BO"
 BO=$(bp status done "shipped" --channel other/status)
-printf '%s' "$BO" | grep -q 'post other/status \[proj-cos\] shipped .*kind=note.*from=proj-cos' && ! printf '%s' "$BO" | grep -q 'msg_T' \
+printf '%s' "$BO" | grep -q 'would post other/status \[proj-cos\] shipped .*kind=note,from=proj-cos' && ! printf '%s' "$BO" | grep -q 'msg_T' \
   && ok "status on another channel posts a note there and leaves the card alone" || bad "status --channel: $BO"
 BO=$(bp status done "shipped" --channel Other.Repo/Status)
-printf '%s' "$BO" | grep -q 'post other-repo/status ' \
+printf '%s' "$BO" | grep -q 'would post other-repo/status ' \
   && ok "a --channel named with capitals is lowercased too" || bad "--channel not slugged: $BO"
 mkdir -p "$SNH/dev/handoffs/Old/board"; mkdir -p "$SCRATCH/Old"
 printf '{"channel":"old/status","thread":"msg_O","at":"09:00"}\n' > "$SNH/dev/handoffs/Old/board/proj-cos.json"
 BO=$(cd "$SCRATCH/Old" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" status working "x" --seat proj-cos --dry-run 2>&1)
-printf '%s' "$BO" | grep -q 'edit msg_O \[proj-cos\] working · x · [a-z-]* on [^ ]* · ' \
+printf '%s' "$BO" | grep -q 'would edit msg_O \[proj-cos\] working · x · [a-z-]* on [^ ]* · ' \
   && ok "a thread recorded before the card still gets role and machine on it" || bad "old thread card: $BO"
 printf '{"channel":"Old/status","thread":"msg_O","at":"09:00"}\n' > "$SNH/dev/handoffs/Old/board/proj-cos.json"
 BO=$(cd "$SCRATCH/Old" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" status working "y" --channel old/status --seat proj-cos --dry-run 2>&1)
-printf '%s' "$BO" | grep -q 'edit msg_O ' && ! printf '%s' "$BO" | grep -q 'kind=note' \
+printf '%s' "$BO" | grep -q 'would edit msg_O ' && ! printf '%s' "$BO" | grep -q 'kind=note' \
   && ok "a seat's own channel recorded before lowercasing still counts as home" || bad "home channel compare: $BO"
 BO=$(bp checkout)
-printf '%s' "$BO" | grep -q 'edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'label msg_T closed=true' \
-  && ok "check-out sets the card to off" || bad "checkout card: $BO"
+printf '%s' "$BO" | grep -q 'would edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'would label msg_T state=off closed=true' \
+  && ok "check-out sets the card to off and closes in one label call" || bad "checkout card: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
 done
 
+section "board SDK integration"
+BOARD_SDK_LIB=""
+for cand in "${AGENT_KIT_BOARD_LIB:-}" "$HOME/.claude/lib/board" "$DIR/scripts/board-runtime"; do
+  if [ -n "$cand" ] && [ -f "$cand/node_modules/@vercel/board/package.json" ]; then
+    BOARD_SDK_LIB="$cand"
+    break
+  fi
+done
+if [ -n "$BOARD_SDK_LIB" ]; then
+  if AGENT_KIT_BOARD_LIB="$BOARD_SDK_LIB" node "$DIR/tests/board-sdk.test.mjs" > "$SCRATCH/board-sdk.log" 2>&1; then
+    ok "board-sdk.test.mjs passed against @vercel/board ($(tail -1 "$SCRATCH/board-sdk.log"))"
+  else
+    bad "board-sdk.test.mjs failed — $(tail -5 "$SCRATCH/board-sdk.log")"
+  fi
+elif [ "${AGENT_KIT_SKIP_NPM:-0}" = "1" ]; then
+  ok "board-sdk.test.mjs skipped (AGENT_KIT_SKIP_NPM=1 and no installed SDK)"
+else
+  bad "board-sdk.test.mjs could not find @vercel/board — run ./install.sh first"
+fi
+
 section "board reminder hook"
 BR="$DIR/hooks/board-reminder.mjs"
 BRH="$SCRATCH/brhome"; mkdir -p "$BRH/.claude/charters"; : > "$BRH/.claude/charters/dev.md"
-TW="$SCRATCH/t-work.jsonl"; TP="$SCRATCH/t-posted.jsonl"
+TW="$SCRATCH/t-work.jsonl"; TP="$SCRATCH/t-posted.jsonl"; TC="$SCRATCH/t-checkout.jsonl"
+TM="$SCRATCH/t-mjs.jsonl"; TCHAIN_OK="$SCRATCH/t-chain-ok.jsonl"; TCHAIN_WORK="$SCRATCH/t-chain-work.jsonl"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' > "$TW"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
   '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py status done x"}}]}}' > "$TP"
-br() { printf '%s' "$1" | HOME="$BRH" node "$BR"; }
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py checkout"}}]}}' > "$TC"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node ~/.claude/scripts/board.mjs status done x"}}]}}' > "$TM"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git commit -m ok && uv run python ~/.claude/scripts/board.py status done x"}}]}}' > "$TCHAIN_OK"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py status working x && git commit -m later"}}]}}' > "$TCHAIN_WORK"
+br() { printf '%s' "$1" | env -u BOARD_URL -u BOARD_TOKEN -u VERCEL_AUTH_TOKEN -u BOARD_REMINDER -u AGENT_KIT_NO_BOARD HOME="$BRH" BOARD_SCOPE="test-team" node "$BR"; }
+out=$(printf '%s' '{"session_id":"s0","agent_type":"dev","transcript_path":"'"$TW"'"}' | env -u BOARD_URL -u BOARD_SCOPE -u BOARD_TOKEN -u VERCEL_AUTH_TOKEN -u BOARD_REMINDER -u AGENT_KIT_NO_BOARD HOME="$BRH" node "$BR")
+[ -z "$out" ] && ok "quiet when Board is not configured" || bad "reminded when Board is unconfigured: $out"
 out=$(br '{"session_id":"s1","agent_type":"dev","transcript_path":"'"$TW"'"}')
 printf '%s' "$out" | grep -q '"decision":"block"' && ok "a seat that did real work without posting is reminded" || bad "no reminder after real work: $out"
 out=$(br '{"session_id":"s1","agent_type":"dev","transcript_path":"'"$TW"'"}')
 [ -z "$out" ] && ok "the reminder comes at most once an hour" || bad "reminded twice within the hour"
 out=$(br '{"session_id":"s2","agent_type":"dev","transcript_path":"'"$TP"'"}')
 [ -z "$out" ] && ok "a seat that posted after its work is not reminded" || bad "reminded after posting: $out"
+out=$(br '{"session_id":"s2b","agent_type":"dev","transcript_path":"'"$TC"'"}')
+[ -z "$out" ] && ok "board.py checkout satisfies the reminder" || bad "reminded after checkout: $out"
+out=$(br '{"session_id":"s2c","agent_type":"dev","transcript_path":"'"$TM"'"}')
+[ -z "$out" ] && ok "board.mjs status satisfies the reminder" || bad "reminded after board.mjs status: $out"
+out=$(br '{"session_id":"s2d","agent_type":"dev","transcript_path":"'"$TCHAIN_OK"'"}')
+[ -z "$out" ] && ok "chained git commit && board.py status is not reminded" || bad "reminded after chained commit+post: $out"
+out=$(br '{"session_id":"s2e","agent_type":"dev","transcript_path":"'"$TCHAIN_WORK"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "chained board.py status && git commit reminds (work came after post)" || bad "missed work after post in chain: $out"
 out=$(br '{"session_id":"s3","agent_type":"dev","transcript_path":"'"$TW"'","stop_hook_active":true}')
 [ -z "$out" ] && ok "no reminder on a stop caused by a stop hook" || bad "reminder loop risk: $out"
 out=$(br '{"session_id":"s4","transcript_path":"'"$TW"'"}')
 [ -z "$out" ] && ok "a session that is not a seat is never reminded" || bad "a plain session was reminded: $out"
 out=$(printf 'not json' | HOME="$BRH" node "$BR"); rc=$?
 [ $rc -eq 0 ] && [ -z "$out" ] && ok "the reminder fails open" || bad "board-reminder on bad input: rc=$rc"
+
+section "first_turn.py & fleet.py edge cases"
+FT_HOME="$SCRATCH/fthome"; FT_REPO="$SCRATCH/myproj"
+mkdir -p "$FT_REPO" "$FT_HOME/.claude/projects"
+git -C "$FT_REPO" init -q 2>/dev/null || true
+FT_ENC=$(printf '%s' "$FT_REPO" | sed 's|[^A-Za-z0-9]|-|g')
+mkdir -p "$FT_HOME/.claude/projects/$FT_ENC"
+printf '{"type":"assistant","timestamp":"2026-11-30T12:00:00Z","cwd":"%s-v2","message":{"model":"claude-opus-4-7","usage":{"input_tokens":1000,"cache_creation_input_tokens":500,"cache_read_input_tokens":200}}}\n' "$FT_REPO" \
+  > "$FT_HOME/.claude/projects/$FT_ENC/s1.jsonl"
+FT_OUT=$(cd "$FT_REPO" && HOME="$FT_HOME" uv run --no-project --quiet python "$DIR/scripts/first_turn.py" --since "2026-01-01 00:00" 2>&1); rc=$?
+[ $rc -eq 0 ] && printf '%s' "$FT_OUT" | grep -q 'median     1,700' \
+  && ok "first_turn.py handles sibling-prefix cwd without ValueError" \
+  || bad "first_turn.py sibling check (rc=$rc): $FT_OUT"
+
+FL_OUT=$(uv run --no-project --quiet python -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import fleet
+assert fleet.window_for("claude-opus-4-7") == 1_000_000
+assert fleet.window_for("claude-opus-4-6") == 1_000_000
+assert fleet.window_for("claude-sonnet-4-6") == 1_000_000
+assert fleet.window_for("claude-haiku-4-5-20251001") == 200_000
+assert fleet.window_for("claude-opus-4-5-20251101") == 200_000
+assert fleet.window_for("claude-sonnet-4-5") == 200_000
+assert fleet.window_for("claude-3-7-sonnet") == 200_000
+print("ok")
+' "$DIR/scripts" 2>&1)
+[ "$FL_OUT" = "ok" ] && ok "fleet.py window_for distinguishes 1M and 200k models" || bad "fleet.py window_for: $FL_OUT"
 
 section "agent definitions pin both axes"
 for f in "$DIR"/agents/*.md; do
@@ -412,7 +483,7 @@ rm -rf "$REPO/.git" "$REPO/.claude"
 RULE_SRC="$REPO/settings/coordination-rule.md"
 
 H1="$SCRATCH/home1"; mkdir -p "$H1"
-if AGENT_KIT_SKIP_VERIFY=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
+if AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H1" bash "$REPO/install.sh" > "$SCRATCH/i1.log" 2>&1; then ok "fresh install exits 0"
 else bad "fresh install failed: $(tail -3 "$SCRATCH/i1.log")"; fi
 [ -d "$H1/.claude/rules" ] && ok "rules/ created" || bad "rules/ not created"
 diff -q "$RULE_SRC" "$H1/.claude/rules/agent-kit-coordination.md" >/dev/null 2>&1 \
@@ -435,26 +506,26 @@ cat > "$H2/.claude/CLAUDE.md" <<'LEGACY'
 - Use ruff for linting and formatting
 LEGACY
 before=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i2.log" 2>&1
 after=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after" ] && ok "legacy CLAUDE.md byte-identical" || bad "legacy CLAUDE.md was modified"
 grep -q "Always use uv" "$H2/.claude/CLAUDE.md" && ok "operator preferences survived" || bad "operator preferences lost"
 grep -qi "legacy" "$SCRATCH/i2.log" && ok "legacy warning fired" || bad "legacy warning missing"
 
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i3.log" 2>&1
 after2=$(shasum "$H2/.claude/CLAUDE.md" | cut -d' ' -f1)
 [ "$before" = "$after2" ] && ok "second run still byte-identical" || bad "second run modified CLAUDE.md"
 
 # The regression the rules-file move exists to fix.
 printf '\n- SENTINEL BULLET\n' >> "$RULE_SRC"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H2" bash "$REPO/install.sh" > "$SCRATCH/i4.log" 2>&1
 grep -q "SENTINEL BULLET" "$H2/.claude/rules/agent-kit-coordination.md" \
   && ok "an edited rule file reaches an installed machine" \
   || bad "edit did NOT propagate — the bug this replaced"
 
 H3="$SCRATCH/home3"; mkdir -p "$H3/.claude"
 printf '# Global Preferences\n\n- Always use uv\n' > "$H3/.claude/CLAUDE.md"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H3" bash "$REPO/install.sh" > "$SCRATCH/i5.log" 2>&1
 grep -qi "legacy" "$SCRATCH/i5.log" && bad "spurious legacy warning" || ok "no spurious legacy warning"
 
 # ---------------------------------------------------------------------------
@@ -520,7 +591,7 @@ cat > "$H4/.claude/settings.json" <<'JSON'
   }
 }
 JSON
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H4" bash "$DIR/install.sh" > "$SCRATCH/i6.log" 2>&1
 [ -f "$H4/.claude/hooks/session-protocol.sh" ] && bad "install.sh left session-protocol.sh in place" \
   || ok "install.sh removed retired session-protocol.sh"
 [ -f "$H4/.claude/hooks/agent-model-guard.mjs" ] && bad "install.sh left the retired agent-model-guard.mjs in place" \
@@ -536,7 +607,7 @@ grep -q 'session-protocol' "$H4/.claude/settings.json" && bad "settings.json sti
 # regression in one path would hide behind the other passing.
 section "install.sh does not clobber an operator's own workflow (scratch HOME)"
 H5="$SCRATCH/home5"; mkdir -p "$H5"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>&1
 [ -f "$H5/.claude/workflows/code-review-pinned.js" ] \
   && ok "install.sh delivered workflows/code-review-pinned.js to ~/.claude" \
   || bad "install.sh did not deliver the workflow to ~/.claude"
@@ -544,7 +615,7 @@ AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i7.log" 2>
 printf '// hand-written by the operator, not ours\nexports.meta={name:"mine"}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/home5-seed.js"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8.log" 2>&1
 cmp -s "$SCRATCH/home5-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh left an unmarked same-named workflow untouched" \
   || bad "install.sh overwrote an operator-owned workflow merely because the name collided"
@@ -554,7 +625,7 @@ grep -q 'not agent-kit-owned' "$SCRATCH/i8.log" \
 # A workflow installed before the rename carries the old marker; it is still ours.
 printf '// claude-infra-owned — installed by claude-infra\nexports.meta={name:"old"}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8b.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i8b.log" 2>&1
 cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh updates a workflow carrying the pre-rename marker" \
   || bad "install.sh left a pre-rename workflow stale"
@@ -564,14 +635,14 @@ cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review
 printf '// forked from a agent-kit-owned base, do not sync\nmodule.exports=()=>{}\n' \
   > "$H5/.claude/workflows/code-review-pinned.js"
 cp "$H5/.claude/workflows/code-review-pinned.js" "$SCRATCH/negation-seed.js"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i10.log" 2>&1
 cmp -s "$SCRATCH/negation-seed.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "a first line that merely mentions the marker does not claim ownership" \
   || bad "substring match on the marker — a file disclaiming ownership was overwritten"
 # The other direction: a marked file must still be refreshed, or ours freezes.
 cp "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js"
 printf '\n// stale tail\n' >> "$H5/.claude/workflows/code-review-pinned.js"
-AGENT_KIT_SKIP_VERIFY=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H5" bash "$DIR/install.sh" > "$SCRATCH/i9.log" 2>&1
 cmp -s "$DIR/workflows/code-review-pinned.js" "$H5/.claude/workflows/code-review-pinned.js" \
   && ok "install.sh refreshed a stale marked workflow" \
   || bad "install.sh left a marked (agent-kit-owned) workflow stale"
@@ -595,13 +666,13 @@ else
   H6="$SCRATCH/home6"; mkdir -p "$H6/.claude/workflows"
   printf '// operator-owned, no marker\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
   cp "$H6/.claude/workflows/code-review-pinned.js" "$SCRATCH/ret-seed.js"
-  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
+  AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret1.log" 2>&1
   cmp -s "$SCRATCH/ret-seed.js" "$H6/.claude/workflows/code-review-pinned.js" \
     && ok "install.sh did not retire an unmarked operator-owned workflow" \
     || bad "install.sh DELETED an unmarked operator-owned workflow named in the manifest"
   # and a marked one at the same path must still be retired
   printf '// agent-kit-owned — installed by agent-kit\nmodule.exports=()=>{}\n' > "$H6/.claude/workflows/code-review-pinned.js"
-  AGENT_KIT_SKIP_VERIFY=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
+  AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$H6" bash "$RREPO/install.sh" > "$SCRATCH/ret2.log" 2>&1
   [ -f "$H6/.claude/workflows/code-review-pinned.js" ] \
     && bad "install.sh failed to retire a MARKED workflow listed in the manifest" \
     || ok "install.sh retired a marked workflow listed in the manifest"

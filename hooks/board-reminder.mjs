@@ -2,13 +2,15 @@
 // Stop: remind a seat, once an hour at most, to post its progress to Board.
 //
 // It speaks only when all of these hold:
+//   - Board is configured (BOARD_URL, BOARD_SCOPE, BOARD_TOKEN, VERCEL_AUTH_TOKEN,
+//     or a Vercel CLI auth file exists) and reminders are not disabled;
 //   - the session runs in a seat role (agent_type has a charter in ~/.claude/charters);
-//   - since its last `board.py` call, the seat did real work: an Edit, a Write, a
-//     NotebookEdit, or a shell `git commit`, `git push` or `gh pr create`;
-//   - it has not been reminded in the last hour;
+//   - it has not been reminded in the last hour (checked before reading the transcript);
+//   - since its last `board.py` / `board.mjs` status or checkout call, the seat did real
+//     work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
+//     or `gh pr create`;
 //   - this stop was not itself caused by a stop hook (no loops).
-// Then it asks Claude to post one status line before stopping. Anything unexpected
-// (no transcript, odd input) and it stays silent: it never blocks a seat on its own error.
+// Anything unexpected (no transcript, odd input) and it stays silent: fail-open.
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +18,34 @@ import { join } from "node:path";
 const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
+const BOARD_POST = /\bboard\.(?:py|mjs)\s+(?:status|checkout)\b/;
 
 function quiet() {
   process.exit(0);
+}
+
+function scrubQuotes(s) {
+  return s.replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/'[^']*'/g, " ");
+}
+
+function boardConfigured(home) {
+  if (process.env.BOARD_REMINDER === "0" || process.env.AGENT_KIT_NO_BOARD === "1") {
+    return false;
+  }
+  if (
+    process.env.BOARD_URL?.trim() ||
+    process.env.BOARD_SCOPE?.trim() ||
+    process.env.BOARD_TOKEN?.trim() ||
+    process.env.VERCEL_AUTH_TOKEN?.trim()
+  ) {
+    return true;
+  }
+  const authPaths = [
+    join(home, "Library", "Application Support", "com.vercel.cli", "auth.json"),
+    join(home, ".local", "share", "com.vercel.cli", "auth.json"),
+    join(home, ".config", "com.vercel.cli", "auth.json"),
+  ];
+  return authPaths.some((p) => existsSync(p));
 }
 
 let input;
@@ -28,10 +55,27 @@ try {
   quiet();
 }
 if (input.stop_hook_active) quiet();
-const role = typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type) ? input.agent_type : null;
-const kit = join(homedir(), ".claude");
+
+const home = homedir();
+if (!boardConfigured(home)) quiet();
+
+const role =
+  typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type)
+    ? input.agent_type
+    : null;
+const kit = join(home, ".claude");
 if (!role || !existsSync(join(kit, "charters", `${role}.md`)) || role === "catalogue") quiet();
 if (!input.transcript_path || !input.session_id || !/^[A-Za-z0-9-]+$/.test(input.session_id)) quiet();
+
+// Check the 1-hour cooldown BEFORE reading and parsing the transcript.
+const stateDir = join(kit, "state", "board-reminder");
+const stateFile = join(stateDir, `${input.session_id}.json`);
+try {
+  const last = JSON.parse(readFileSync(stateFile, "utf8")).at;
+  if (typeof last === "number" && Date.now() - last < HOUR) quiet();
+} catch {
+  // never reminded: go on
+}
 
 let lines;
 try {
@@ -40,9 +84,10 @@ try {
   quiet();
 }
 
-// Walk back from the end to the last board.py call, counting real work on the way.
+// Walk back from the end to the last board status/checkout call, counting real work on the way.
 let work = 0;
-for (let i = lines.length - 1; i >= 0; i--) {
+let posted = false;
+for (let i = lines.length - 1; i >= 0 && !posted; i--) {
   let row;
   try {
     row = JSON.parse(lines[i]);
@@ -51,25 +96,31 @@ for (let i = lines.length - 1; i >= 0; i--) {
   }
   const content = row?.message?.content;
   if (row?.type !== "assistant" || !Array.isArray(content)) continue;
-  let posted = false;
-  for (const part of content) {
+
+  for (let j = content.length - 1; j >= 0 && !posted; j--) {
+    const part = content[j];
     if (part?.type !== "tool_use") continue;
+    if (REAL_WORK.has(part.name)) {
+      work++;
+      continue;
+    }
+    if (part.name !== "Bash") continue;
     const cmd = typeof part.input?.command === "string" ? part.input.command : "";
-    if (/board\.py\s+status\b/.test(cmd) && !/\bgit\b/.test(cmd)) posted = true;
-    else if (REAL_WORK.has(part.name) || (part.name === "Bash" && REAL_SHELL.test(cmd))) work++;
+    const segs = cmd.split(/(?:&&|\|\||;|\n)/);
+    for (let k = segs.length - 1; k >= 0; k--) {
+      const scrubbed = scrubQuotes(segs[k]);
+      if (BOARD_POST.test(scrubbed)) {
+        posted = true;
+        break;
+      }
+      if (REAL_SHELL.test(scrubbed)) {
+        work++;
+      }
+    }
   }
-  if (posted) break;
 }
 if (work === 0) quiet();
 
-const stateDir = join(kit, "state", "board-reminder");
-const stateFile = join(stateDir, `${input.session_id}.json`);
-try {
-  const last = JSON.parse(readFileSync(stateFile, "utf8")).at;
-  if (Date.now() - last < HOUR) quiet();
-} catch {
-  // never reminded: go on
-}
 try {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(stateFile, JSON.stringify({ at: Date.now() }) + "\n");
@@ -77,10 +128,12 @@ try {
   quiet();
 }
 
-process.stdout.write(JSON.stringify({
-  decision: "block",
-  reason:
-    "You did real work since your last Board post. Post one line on where it stands before you stop: " +
-    "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
-    "This reminder comes at most once an hour.",
-}) + "\n");
+process.stdout.write(
+  JSON.stringify({
+    decision: "block",
+    reason:
+      "You did real work since your last Board post. Post one line on where it stands before you stop: " +
+      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
+      "This reminder comes at most once an hour.",
+  }) + "\n",
+);

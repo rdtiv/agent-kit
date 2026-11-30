@@ -1,0 +1,10 @@
+{
+  "name": "agent-kit-board-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pinned @vercel/board SDK runtime installed by agent-kit into ~/.claude/lib/board",
+  "dependencies": {
+    "@vercel/board": "0.57.0"
+  }
+}

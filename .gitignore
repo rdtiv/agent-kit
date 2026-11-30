@@ -5,3 +5,4 @@
 # the integration ground stages an entire second copy of the tree.
 .claude/
 __pycache__/
+node_modules/

@@ -13,9 +13,11 @@
 
 **What it installs:** helper agents that pin their own model and effort, the
 coordination rule and working preferences, a `PreToolUse` hook that refuses
-working-tree-destroying git outside a worktree or scratch path, and an
-after-compaction hook. The seat roles, charters, packs and scripts need the
-repository: run `./install.sh` from a clone to get them.
+working-tree-destroying git outside a worktree or scratch path, an
+after-compaction `SessionStart` hook, and a `Stop` hook that reminds active seats
+to post progress to Board at most once an hour. The seat roles, charters, packs
+and scripts (including the `@vercel/board` SDK runtime) need the repository: run
+`./install.sh` from a clone to get them.
 
 
 ---
@@ -27,8 +29,8 @@ repository: run `./install.sh` from a clone to get them.
 2. Write each file in **Part 1** below verbatim to its stated path. If a file
    already exists, overwrite it (these are the canonical versions).
 3. **Merge** — do not overwrite — the settings fragment in **Part 2** into
-   `~/.claude/settings.json`: read the existing file, add the `PreToolUse`
-   and `SessionStart` entries to its `hooks` object (create `hooks` if absent, append
+   `~/.claude/settings.json`: read the existing file, add the `PreToolUse`,
+   `SessionStart`, and `Stop` entries to its `hooks` object (create `hooks` if absent, append
    to existing arrays rather than replacing them), and re-validate that
    the result parses as JSON.
 4. **Write** the section in **Part 3** to
@@ -51,7 +53,7 @@ repository: run `./install.sh` from a clone to get them.
 **Repo-level install (optional, per repository):** for repos that also run
 cloud sessions (where `~/.claude` doesn't exist), copy the helper agent
 files + the hooks into the repo's `.claude/agents/` and `.claude/hooks/`, add
-the same `PreToolUse` and `SessionStart` blocks to the repo's `.claude/settings.json`, whitelist
+the same `PreToolUse`, `SessionStart`, and `Stop` blocks to the repo's `.claude/settings.json`, whitelist
 `.claude/agents/` and `.claude/hooks/` in `.gitignore` if `.claude/*` is
 ignored, and land it as a PR. Repo-specific conventions (lint commands, house
 review doctrine, port rules) may be folded into the repo-level copies of the
@@ -372,13 +374,15 @@ process.stdout.write(lines.join("\n") + "\n");
 // Stop: remind a seat, once an hour at most, to post its progress to Board.
 //
 // It speaks only when all of these hold:
+//   - Board is configured (BOARD_URL, BOARD_SCOPE, BOARD_TOKEN, VERCEL_AUTH_TOKEN,
+//     or a Vercel CLI auth file exists) and reminders are not disabled;
 //   - the session runs in a seat role (agent_type has a charter in ~/.claude/charters);
-//   - since its last `board.py` call, the seat did real work: an Edit, a Write, a
-//     NotebookEdit, or a shell `git commit`, `git push` or `gh pr create`;
-//   - it has not been reminded in the last hour;
+//   - it has not been reminded in the last hour (checked before reading the transcript);
+//   - since its last `board.py` / `board.mjs` status or checkout call, the seat did real
+//     work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
+//     or `gh pr create`;
 //   - this stop was not itself caused by a stop hook (no loops).
-// Then it asks Claude to post one status line before stopping. Anything unexpected
-// (no transcript, odd input) and it stays silent: it never blocks a seat on its own error.
+// Anything unexpected (no transcript, odd input) and it stays silent: fail-open.
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -386,9 +390,34 @@ import { join } from "node:path";
 const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
+const BOARD_POST = /\bboard\.(?:py|mjs)\s+(?:status|checkout)\b/;
 
 function quiet() {
   process.exit(0);
+}
+
+function scrubQuotes(s) {
+  return s.replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/'[^']*'/g, " ");
+}
+
+function boardConfigured(home) {
+  if (process.env.BOARD_REMINDER === "0" || process.env.AGENT_KIT_NO_BOARD === "1") {
+    return false;
+  }
+  if (
+    process.env.BOARD_URL?.trim() ||
+    process.env.BOARD_SCOPE?.trim() ||
+    process.env.BOARD_TOKEN?.trim() ||
+    process.env.VERCEL_AUTH_TOKEN?.trim()
+  ) {
+    return true;
+  }
+  const authPaths = [
+    join(home, "Library", "Application Support", "com.vercel.cli", "auth.json"),
+    join(home, ".local", "share", "com.vercel.cli", "auth.json"),
+    join(home, ".config", "com.vercel.cli", "auth.json"),
+  ];
+  return authPaths.some((p) => existsSync(p));
 }
 
 let input;
@@ -398,10 +427,27 @@ try {
   quiet();
 }
 if (input.stop_hook_active) quiet();
-const role = typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type) ? input.agent_type : null;
-const kit = join(homedir(), ".claude");
+
+const home = homedir();
+if (!boardConfigured(home)) quiet();
+
+const role =
+  typeof input.agent_type === "string" && /^[a-z][a-z0-9-]*$/.test(input.agent_type)
+    ? input.agent_type
+    : null;
+const kit = join(home, ".claude");
 if (!role || !existsSync(join(kit, "charters", `${role}.md`)) || role === "catalogue") quiet();
 if (!input.transcript_path || !input.session_id || !/^[A-Za-z0-9-]+$/.test(input.session_id)) quiet();
+
+// Check the 1-hour cooldown BEFORE reading and parsing the transcript.
+const stateDir = join(kit, "state", "board-reminder");
+const stateFile = join(stateDir, `${input.session_id}.json`);
+try {
+  const last = JSON.parse(readFileSync(stateFile, "utf8")).at;
+  if (typeof last === "number" && Date.now() - last < HOUR) quiet();
+} catch {
+  // never reminded: go on
+}
 
 let lines;
 try {
@@ -410,9 +456,10 @@ try {
   quiet();
 }
 
-// Walk back from the end to the last board.py call, counting real work on the way.
+// Walk back from the end to the last board status/checkout call, counting real work on the way.
 let work = 0;
-for (let i = lines.length - 1; i >= 0; i--) {
+let posted = false;
+for (let i = lines.length - 1; i >= 0 && !posted; i--) {
   let row;
   try {
     row = JSON.parse(lines[i]);
@@ -421,25 +468,31 @@ for (let i = lines.length - 1; i >= 0; i--) {
   }
   const content = row?.message?.content;
   if (row?.type !== "assistant" || !Array.isArray(content)) continue;
-  let posted = false;
-  for (const part of content) {
+
+  for (let j = content.length - 1; j >= 0 && !posted; j--) {
+    const part = content[j];
     if (part?.type !== "tool_use") continue;
+    if (REAL_WORK.has(part.name)) {
+      work++;
+      continue;
+    }
+    if (part.name !== "Bash") continue;
     const cmd = typeof part.input?.command === "string" ? part.input.command : "";
-    if (/board\.py\s+status\b/.test(cmd) && !/\bgit\b/.test(cmd)) posted = true;
-    else if (REAL_WORK.has(part.name) || (part.name === "Bash" && REAL_SHELL.test(cmd))) work++;
+    const segs = cmd.split(/(?:&&|\|\||;|\n)/);
+    for (let k = segs.length - 1; k >= 0; k--) {
+      const scrubbed = scrubQuotes(segs[k]);
+      if (BOARD_POST.test(scrubbed)) {
+        posted = true;
+        break;
+      }
+      if (REAL_SHELL.test(scrubbed)) {
+        work++;
+      }
+    }
   }
-  if (posted) break;
 }
 if (work === 0) quiet();
 
-const stateDir = join(kit, "state", "board-reminder");
-const stateFile = join(stateDir, `${input.session_id}.json`);
-try {
-  const last = JSON.parse(readFileSync(stateFile, "utf8")).at;
-  if (Date.now() - last < HOUR) quiet();
-} catch {
-  // never reminded: go on
-}
 try {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(stateFile, JSON.stringify({ at: Date.now() }) + "\n");
@@ -447,13 +500,15 @@ try {
   quiet();
 }
 
-process.stdout.write(JSON.stringify({
-  decision: "block",
-  reason:
-    "You did real work since your last Board post. Post one line on where it stands before you stop: " +
-    "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
-    "This reminder comes at most once an hour.",
-}) + "\n");
+process.stdout.write(
+  JSON.stringify({
+    decision: "block",
+    reason:
+      "You did real work since your last Board post. Post one line on where it stands before you stop: " +
+      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
+      "This reminder comes at most once an hour.",
+  }) + "\n",
+);
 ```
 
 ### `~/.claude/hooks/git-destruction-guard.mjs`
@@ -473,30 +528,89 @@ process.stdout.write(JSON.stringify({
  *
  * Allowed automatically: destructive git inside `.claude/worktrees/`,
  * `/tmp`, `/private/tmp`, or a `scratchpad` path (throwaway by contract),
- * judged per git invocation via `-C <path>` or, absent -C, the call's cwd.
- * Everything else destructive → deny with guidance. The operator can always
- * run the command themselves in a terminal.
+ * judged per git invocation via `-C <path>`, a preceding `cd <path>`, or
+ * the call's cwd. Everything else destructive → deny with guidance. The
+ * operator can always run the command themselves in a terminal.
  */
 
-const DESTRUCTIVE = [
-  /\breset\s+(?:\S+\s+)*--(?:hard|merge)\b/,      // git reset --hard / --merge
-  /\bclean\b[^&|;]*\s(?:-[a-zA-Z]*f|--force\b)/,  // git clean -f / -fd / --force …
-  /\bcheckout\s+(?:\S+\s+)*(?:--\s+)?\.(?:\s|$)/, // git checkout [--] .
-  /\bcheckout\s+(?:\S+\s+)*-f\b/,                 // git checkout -f
-  /\bcheckout\s+(?:\S+\s+)*--\s+\S/,              // git checkout <ref> -- <path> (clobbers path)
-  /\bstash\s+(?:drop|clear)\b/,                   // git stash drop/clear
-];
-
-// `git restore` discards worktree changes unless it is a pure staged (index-only)
-// call. Recognize both the long and short spellings of both flags: --staged/-S is
-// index-only (safe); --worktree/-W (or the default, no flag) touches the worktree.
-const RESTORE = /\brestore\b/;
-const RESTORE_STAGED = /(?:^|\s)(?:--staged|-S)(?=\s|$)/;
-const RESTORE_WORKTREE = /(?:^|\s)(?:--worktree|-W)(?=\s|$)/;
-const restoreIsDestructive = (s) =>
-  RESTORE.test(s) && !(RESTORE_STAGED.test(s) && !RESTORE_WORKTREE.test(s));
+import { resolve } from "node:path";
 
 const SAFE_PATH = /(\.claude\/worktrees\/|^\/tmp\/|^\/private\/tmp\/|\/scratchpad(\/|$))/;
+
+// Match `git [global flags...] <subcommand> <rest...>` on a quote/heredoc-scrubbed segment.
+const GIT_INVOCATION =
+  /\bgit\b(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=\S+|\s+\S+)|--no-pager|--bare|--literal-pathspecs|-p))*\s+([a-z][a-z0-9-]*)\b([\s\S]*)/i;
+
+function stripHeredocs(cmd) {
+  // Remove heredoc bodies (`<<EOF ... EOF`, `<<-'END' ... END`) so prose inside
+  // commit messages or script templates is never mistaken for live shell commands.
+  const lines = cmd.split("\n");
+  const out = [];
+  let delim = null;
+  let stripTabs = false;
+  for (const line of lines) {
+    if (delim !== null) {
+      const check = stripTabs ? line.replace(/^\t+/, "") : line;
+      if (check.trim() === delim) {
+        delim = null;
+        stripTabs = false;
+      }
+      continue;
+    }
+    out.push(line);
+    const m = line.match(/<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?![A-Za-z0-9_])/);
+    if (m) {
+      stripTabs = m[1] === "-";
+      delim = m[3];
+    }
+  }
+  return out.join("\n");
+}
+
+function scrubQuotes(seg) {
+  return seg.replace(/"(?:\\.|[^"\\])*"/g, ' "" ').replace(/'[^']*'/g, " '' ");
+}
+
+function isDestructiveGit(scrubbed) {
+  const m = scrubbed.match(GIT_INVOCATION);
+  if (!m) return false;
+  const sub = m[1].toLowerCase();
+  const rest = m[2] || "";
+
+  if (sub === "reset") {
+    return /(?:^|\s)--(?:hard|merge)(?=\s|$)/.test(rest);
+  }
+  if (sub === "clean") {
+    // Dry-run (`-n`, `-nd`, `-ndf`, `--dry-run`) never deletes anything.
+    if (/(?:^|\s)(?:-[a-zA-Z]*n|--dry-run\b)/.test(rest)) return false;
+    return /(?:^|\s)(?:-[a-zA-Z]*f|--force\b)/.test(rest);
+  }
+  if (sub === "checkout") {
+    return (
+      /(?:^|\s)(?:--\s+)?\.(?=\s|$)/.test(rest) ||
+      /(?:^|\s)-f(?=\s|$)/.test(rest) ||
+      /(?:^|\s)--\s+\S/.test(rest)
+    );
+  }
+  if (sub === "stash") {
+    return /^\s*(?:drop|clear)\b/.test(rest);
+  }
+  if (sub === "restore") {
+    // Index-only (`--staged` / `-S` without `--worktree` / `-W`) is safe.
+    const staged = /(?:^|\s)(?:--staged|-S)(?=\s|$)/.test(rest);
+    const worktree = /(?:^|\s)(?:--worktree|-W)(?=\s|$)/.test(rest);
+    return !(staged && !worktree);
+  }
+  return false;
+}
+
+function updateCwdFromCd(seg, currentCwd) {
+  const m = seg.trim().match(/^cd(?:\s+(--)\s+|\s+)?(?:"([^"]+)"|'([^']+)'|(\S+))?\s*$/);
+  if (!m) return currentCwd;
+  const target = m[2] ?? m[3] ?? m[4] ?? "";
+  if (!target || target === "-" || target.startsWith("~")) return "";
+  return currentCwd ? resolve(currentCwd, target) : target;
+}
 
 const chunks = [];
 process.stdin.on("data", (c) => chunks.push(c));
@@ -508,47 +622,56 @@ process.stdin.on("end", () => {
     process.exit(0);
   }
   if (input.tool_name !== "Bash") process.exit(0);
-  const command = String(input.tool_input?.command || "");
-  if (!/\bgit\b/.test(command)) process.exit(0);
+  const rawCommand = String(input.tool_input?.command || "");
+  if (!/\bgit\b/.test(rawCommand)) process.exit(0);
 
-  const cwd = String(input.cwd || "");
-  const cwdSafe = SAFE_PATH.test(cwd + "/");
+  const command = stripHeredocs(rawCommand);
+  let effectiveCwd = String(input.cwd || "");
 
-  // Examine each `git …` invocation within the (possibly compound) command.
-  // Conservative: one unsafely-scoped destructive invocation denies the call.
-  const gitCalls = command.split(/(?:&&|\|\||;|\|)/).filter((s) => /\bgit\b/.test(s));
-  for (const seg of gitCalls) {
-    // Test destructiveness against a quote-stripped copy so a destructive verb
-    // that only appears INSIDE a string literal — `echo "git reset --hard"`,
-    // `git log --grep="git clean -fd"`, writing docs that mention the command —
-    // is not mistaken for a real invocation. Real destructive git never quotes
-    // its subcommand/flags. Path args (e.g. `-C "…"`) stay on the original seg.
-    const scrubbed = seg.replace(/"[^"]*"/g, " ").replace(/'[^']*'/g, " ");
-    const destructive =
-      DESTRUCTIVE.some((re) => re.test(scrubbed)) || restoreIsDestructive(scrubbed);
-    if (!destructive) continue;
+  // Walk compound command chains in order so `cd <safe-path> && git ...` scopes
+  // the subsequent git invocation, while pipes keep the outer cwd.
+  const chains = command.split(/(?:&&|\|\||;|\n)/);
+  for (const chain of chains) {
+    const trimmed = chain.trim();
+    if (!trimmed) continue;
 
-    const cFlag = seg.match(/-C\s+("[^"]+"|'[^']+'|\S+)/);
-    const target = cFlag ? cFlag[1].replace(/^["']|["']$/g, "") : null;
-    const scopedSafe = target ? SAFE_PATH.test(target + "/") : cwdSafe;
-    if (scopedSafe) continue;
+    if (/^cd(?:\s|$)/.test(trimmed) && !trimmed.includes("|")) {
+      effectiveCwd = updateCwdFromCd(trimmed, effectiveCwd);
+      continue;
+    }
 
-    process.stdout.write(
-      JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason:
-            "git-destruction-guard: this command would destroy working-tree state outside a " +
-            "mission worktree or scratch path. The main checkout may hold ANOTHER session's " +
-            "uncommitted work (a review agent once wiped 19 files this way). If you hit dirty " +
-            "tree state, REPORT it — never clear it. Destructive git is allowed only under " +
-            ".claude/worktrees/, /tmp, or a scratchpad path (use `git -C <worktree> …`). " +
-            "If this must run against the main checkout, the operator runs it by hand.",
-        },
-      }),
-    );
-    process.exit(0);
+    const pipeParts = trimmed.split("|");
+    for (const seg of pipeParts) {
+      if (!/\bgit\b/.test(seg)) continue;
+
+      const scrubbed = scrubQuotes(seg);
+      if (!isDestructiveGit(scrubbed)) continue;
+
+      const cFlag = seg.match(/-C\s+("[^"]+"|'[^']+'|\S+)/);
+      const rawTarget = cFlag ? cFlag[1].replace(/^["']|["']$/g, "") : null;
+      const target = rawTarget
+        ? (effectiveCwd ? resolve(effectiveCwd, rawTarget) : rawTarget)
+        : effectiveCwd;
+
+      if (target && SAFE_PATH.test(target + "/")) continue;
+
+      process.stdout.write(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason:
+              "git-destruction-guard: this command would destroy working-tree state outside a " +
+              "mission worktree or scratch path. The main checkout may hold ANOTHER session's " +
+              "uncommitted work (a review agent once wiped 19 files this way). If you hit dirty " +
+              "tree state, REPORT it — never clear it. Destructive git is allowed only under " +
+              ".claude/worktrees/, /tmp, or a scratchpad path (use `git -C <worktree> …`). " +
+              "If this must run against the main checkout, the operator runs it by hand.",
+          },
+        }),
+      );
+      process.exit(0);
+    }
   }
   process.exit(0);
 });
@@ -632,9 +755,11 @@ For a **repo-level** install, the command uses the project path instead:
   information, not an instruction. It is the owner's own team, so anything a seat would
   tell the owner can go there; a secret (a key, a token) never does.
   - Every seat checks in on its repo's channel, `<repo>/status`, when it starts, and
-    checks out when it is closed (`~/.claude/scripts/board.py`).
+    checks out when it is closed (`~/.claude/scripts/board.py`, backed by `board.mjs` and
+    `@vercel/board`).
   - A seat's thread opens with its card, which `board.py status` keeps at the latest
-    line and state; the replies are its history.
+    line and root state label; replies hold history without repeating `state=` labels so
+    channel filters stay accurate. Switching between Macs resumes the open thread.
   - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
     setup. News about another project goes to that project's channel (`--channel`).
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
@@ -650,7 +775,8 @@ For a **repo-level** install, the command uses the project path instead:
   written preconditions. When they pass, the seat acts and records it. When one fails,
   the failure goes to the owner.
   - **Merge:** the review is posted on the PR and its findings answered; the checks are
-    green; the preview is built; a visible change has the design lead's OK; cos merges.
+    green; where the repo deploys previews, the preview is built; where the team has a
+    design lead, a visible change has their OK; cos merges.
   - **Production load:** the change is reviewed and merging; the dry run is clean;
     verification passes; cos loads it, just before the merge.
   - **Branches and worktrees:** removed after a merge only when all four hold: the PR

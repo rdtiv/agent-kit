@@ -92,15 +92,21 @@ practice is one machine per seat. `/handoff` attaches the file to its Board post
 Checking a seat out moves its handoff to `closed/`, so the folder holds only open seats.
 
 **Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
-starts (`board.py checkin` makes the channel if needed), posts its state there, and
-checks out when it is closed. The thread's first post is the seat's card: each status
-rewrites it to the latest line and state, because a channel view shows the card in full
-and only a count of replies; the line is also posted as a reply, for the history.
-Channel names are the repo's folder name in lowercase, with any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to `my-app/status`), so folder names that differ only in case or punctuation share a channel: give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
+starts (`board.py checkin`, backed by `board.mjs` and the pinned `@vercel/board` SDK), posts
+its state there, and checks out when it is closed. Check-in automatically creates the channel
+if missing and resumes any open thread for that seat across Mini and Air. The thread's root
+post is the seat's card: each status rewrites it to the latest line and updates root labels
+only (never repeating `state=` on replies so channel filters stay accurate), while posting the
+line as a reply for history. Channel names are the repo's folder name in lowercase, with any
+character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
+`my-app/status`), so folder names that differ only in case or punctuation share a channel:
+give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
 `~/.claude/settings.json` so every session reaches the right board.
 
-**Two hooks.** One refuses working-tree-destroying git outside a worktree or scratch
-path. The other, after a compaction, points the seat back at its handoff and charter.
+**Three hooks.** `git-destruction-guard.mjs` (`PreToolUse`) refuses working-tree-destroying
+git outside a worktree or scratch path. `after-compaction.mjs` (`SessionStart`) points a
+compacted seat back at its handoff and charter. `board-reminder.mjs` (`Stop`) reminds an
+active seat at most once an hour when it did real work without posting to Board.
 
 ---
 
@@ -251,9 +257,11 @@ Small conversational work needs none of this: plain prompting is fine.
 
 ## Behaviors that look like bugs
 
-- **A commit message describing destructive git gets denied** from a non-scratch
-  directory. The guard inspects the command text, and an incident write-up contains
-  exactly those words. Use `git commit -F <file>` and `gh pr --body-file <file>`.
+- **Unquoted destructive git outside a worktree is denied.** `git-destruction-guard.mjs`
+  strips quoted strings and heredoc bodies and anchors on actual `git` subcommands, so
+  commit messages, filenames like `src/restore.py`, and `git clean -n` pass cleanly.
+  Unquoted destructive commands outside `.claude/worktrees/`, `/tmp`, or `scratchpad` are
+  still denied; run those in a terminal by hand.
 - Workflow-internal `agent()` calls bypass hooks entirely — so use a pinned
   `agentType:` inside the workflow script, **not** `model:`. Measured: `agentType:
   "finder"` resolves to sonnet at `effort=medium` per its definition, while
@@ -272,9 +280,11 @@ Small conversational work needs none of this: plain prompting is fine.
 | `~/.claude/rules/agent-kit-coordination.md` | The always-loaded coordination rule. Installer-owned and overwritten every run |
 | `~/.claude/rules/agent-kit-preferences.md` | The owner's working preferences, loaded beside it |
 | `~/.claude/commands/` | `/handoff`, `/ready`, `/exec-briefing`, `/review-pinned` |
-| `~/.claude/scripts/` | What a seat runs: `seat.py`, `briefing.py`, `fleet.py`, `landed.sh` (is every file of a branch landed?), and the ops scripts `compactions.py`, `first_turn.py`, `wt_audit.py`, each taking `--project` |
-| `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f`, `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Matches quote-stripped text, so merely *mentioning* those commands in a string is fine |
+| `~/.claude/scripts/` | What a seat runs: `board.mjs` (direct `@vercel/board` SDK client) + `board.py` shim, `seat.py`, `briefing.py`, `fleet.py`, `landed.sh` (is every file of a branch landed?), and the ops scripts `compactions.py`, `first_turn.py`, `wt_audit.py`, each taking `--project` |
+| `~/.claude/lib/board/` | Pinned `@vercel/board` runtime installed by `./install.sh` (cached by lockfile hash) |
+| `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f` (not `-n`/`--dry-run`), `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Strips quoted text and heredoc bodies, tracks `cd <safe-path> &&`, and anchors on git subcommands |
 | `~/.claude/hooks/after-compaction.mjs` | After a compaction, points the seat at its handoff and its role's charter |
+| `~/.claude/hooks/board-reminder.mjs` | `Stop` hook: reminds an active seat at most once an hour when it did real work without posting to Board (silent when Board is unconfigured) |
 | `~/.claude/workflows/` | Dynamic workflows the harness discovers by name, currently `code-review-pinned.js`. **Shared ground:** only files carrying the `agent-kit-owned` marker on line 1 (or the older `claude-infra-owned`) are ever overwritten |
 | `~/.claude/settings.json` | Hook wiring, merged into whatever is already there |
 
@@ -322,7 +332,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-166 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+181 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
