@@ -97,7 +97,9 @@ its state there, and checks out when it is closed. Check-in automatically create
 if missing and resumes any open thread for that seat across Mini and Air. The thread's root
 post is the seat's card: each status rewrites it to the latest line and updates root labels
 only (never repeating `state=` on replies so channel filters stay accurate), while posting the
-line as a reply for history. Channel names are the repo's folder name in lowercase, with any
+line as a reply for history. A channel lists threads by when they started, and a reply
+doesn't move a thread, so a seat's first check-in or status on a new day closes its earlier
+card and starts a fresh one, carrying its handoff. Channel names are the repo's folder name in lowercase, with any
 character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
 `my-app/status`), so folder names that differ only in case or punctuation share a channel:
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of

@@ -32,7 +32,8 @@
     writes bypass root-card edits, label hygiene, and cross-Mac thread continuity.
   - A seat's thread opens with its card, which `board.py status` keeps at the latest
     line and root state label; replies hold history without repeating `state=` labels so
-    channel filters stay accurate. Switching between Macs resumes the open thread.
+    channel filters stay accurate. Switching between Macs resumes the open thread; a
+    new day starts a fresh card, since channels list threads by when they started.
   - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
     setup. News about another project goes to that project's channel (`--channel`).
     Channels cannot be deleted in `@vercel/board`: never create throwaway or ad-hoc
