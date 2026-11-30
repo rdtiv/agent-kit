@@ -352,3 +352,15 @@ a repo-level copy, `./sync-repo.sh <path>` and land it as a PR there.
 `setup-prompt.md` is **generated** — edit `settings/setup-prompt.template.md` and run
 `node build-setup-prompt.mjs`. `./verify.sh` fails if the committed copy doesn't match
 a fresh generation.
+
+**Working on Board (`scripts/board.mjs`):**
+- Always write through `board.py` / `board.mjs` rather than raw `vercel board post`/`reply`
+  so root cards, labels, and cross-Mac seat continuity stay intact.
+- Keep state labels (`state`, `seat`, `machine`, `closed`, `handoff_att`, `handoff_at`) on
+  thread root cards only — never on replies.
+- Preserve hosted Vercel CLI auth compatibility: `vercel@50.28.0 api -i` emits `HTTP 200 OK`
+  (no `/1.1` or `/2`) and requires `--scope <team>` so `teamId` is not overwritten by
+  `config.currentTeam`, while binary attachment transfers stay on direct presigned `fetch`.
+- Channels cannot be deleted in `@vercel/board@0.57.0`: run automated tests via `./verify.sh`
+  (which executes `tests/board-sdk.test.mjs`, including real SQLite `local.db` on Node 22),
+  and use `--channel agent-kit-test` for any live smoke test.
