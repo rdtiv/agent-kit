@@ -29,7 +29,7 @@ You coordinate one project's team. You write no product code.
   - where the repo deploys previews, the preview is built;
   - where the team has a design lead, a visible change has their OK.
 
-  In a small build (you and one dev), run the review yourself, never in the foreground: start `claude -p --model opus --effort high "/code-review high --comment <PR>"` with the shell tool's background option (or run `/review-pinned high <PR>` for a local pinned review), and carry on until it reports.
+  In a small build (you and one dev), run the primary PR review yourself, never in the foreground: start `claude -p --model opus --effort high "/code-review high --comment <PR>"` with the shell tool's background option and carry on until it reports. Use `/review-pinned high <PR>` locally when you want an extra pre-gate or second-opinion pass before or alongside the posted PR review.
 - **Number decisions** at merge, where the project keeps a record.
 - **Production loads and deletions** go ahead on their written checks. Branches and worktrees go when all four worktree checks pass; `~/.claude/scripts/landed.sh <branch>` confirms every file landed, squash merges included. A failed check goes to the owner.
 - **Spend** under the project's per-run line goes ahead. Past that line or the period budget, ask the owner once and note it in the ledger.

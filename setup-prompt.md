@@ -627,50 +627,65 @@ process.stdin.on("end", () => {
 
   const command = stripHeredocs(rawCommand);
   let effectiveCwd = String(input.cwd || "");
+  let sawCdInChain = false;
 
-  // Walk compound command chains in order so `cd <safe-path> && git ...` scopes
-  // the subsequent git invocation, while pipes keep the outer cwd.
-  const chains = command.split(/(?:&&|\|\||;|\n)/);
-  for (const chain of chains) {
-    const trimmed = chain.trim();
-    if (!trimmed) continue;
+  // Walk compound command chains preserving separators (`&&`, `||`, `;`, `\n`).
+  // A `cd <path>` ONLY proves the new cwd for commands following `&&`.
+  // Across `||`, `;`, or `\n`, an earlier `cd` may have failed (leaving bash in the
+  // main checkout) or succeeded into an unsafe path, so cwd becomes unproved (`""`)
+  // and destructive git is conservatively denied unless `-C <safe>` is explicit.
+  const parts = command.split(/(\&\&|\|\||;|\n)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const trimmed = (parts[i] || "").trim();
+    const nextSep = parts[i + 1] || "";
 
-    if (/^cd(?:\s|$)/.test(trimmed) && !trimmed.includes("|")) {
-      effectiveCwd = updateCwdFromCd(trimmed, effectiveCwd);
-      continue;
+    if (trimmed) {
+      if (/^cd(?:\s|$)/.test(trimmed) && !trimmed.includes("|")) {
+        sawCdInChain = true;
+        if (nextSep === "&&") {
+          effectiveCwd = updateCwdFromCd(trimmed, effectiveCwd);
+        } else {
+          effectiveCwd = "";
+        }
+      } else {
+        const pipeParts = trimmed.split("|");
+        for (const seg of pipeParts) {
+          if (!/\bgit\b/.test(seg)) continue;
+
+          const scrubbed = scrubQuotes(seg);
+          if (!isDestructiveGit(scrubbed)) continue;
+
+          const cFlag = seg.match(/-C\s+("[^"]+"|'[^']+'|\S+)/);
+          const rawTarget = cFlag ? cFlag[1].replace(/^["']|["']$/g, "") : null;
+          const target = rawTarget
+            ? (effectiveCwd ? resolve(effectiveCwd, rawTarget) : rawTarget)
+            : effectiveCwd;
+
+          if (target && SAFE_PATH.test(target + "/")) continue;
+
+          process.stdout.write(
+            JSON.stringify({
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason:
+                  "git-destruction-guard: this command would destroy working-tree state outside a " +
+                  "mission worktree or scratch path. The main checkout may hold ANOTHER session's " +
+                  "uncommitted work (a review agent once wiped 19 files this way). If you hit dirty " +
+                  "tree state, REPORT it — never clear it. Destructive git is allowed only under " +
+                  ".claude/worktrees/, /tmp, or a scratchpad path (use `git -C <worktree> …`). " +
+                  "If this must run against the main checkout, the operator runs it by hand.",
+              },
+            }),
+          );
+          process.exit(0);
+        }
+      }
     }
 
-    const pipeParts = trimmed.split("|");
-    for (const seg of pipeParts) {
-      if (!/\bgit\b/.test(seg)) continue;
-
-      const scrubbed = scrubQuotes(seg);
-      if (!isDestructiveGit(scrubbed)) continue;
-
-      const cFlag = seg.match(/-C\s+("[^"]+"|'[^']+'|\S+)/);
-      const rawTarget = cFlag ? cFlag[1].replace(/^["']|["']$/g, "") : null;
-      const target = rawTarget
-        ? (effectiveCwd ? resolve(effectiveCwd, rawTarget) : rawTarget)
-        : effectiveCwd;
-
-      if (target && SAFE_PATH.test(target + "/")) continue;
-
-      process.stdout.write(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: "deny",
-            permissionDecisionReason:
-              "git-destruction-guard: this command would destroy working-tree state outside a " +
-              "mission worktree or scratch path. The main checkout may hold ANOTHER session's " +
-              "uncommitted work (a review agent once wiped 19 files this way). If you hit dirty " +
-              "tree state, REPORT it — never clear it. Destructive git is allowed only under " +
-              ".claude/worktrees/, /tmp, or a scratchpad path (use `git -C <worktree> …`). " +
-              "If this must run against the main checkout, the operator runs it by hand.",
-          },
-        }),
-      );
-      process.exit(0);
+    if (nextSep && nextSep !== "&&" && sawCdInChain) {
+      effectiveCwd = "";
+      sawCdInChain = false;
     }
   }
   process.exit(0);

@@ -26,15 +26,30 @@ sys.path.insert(0, str(Path(__file__).parent))
 from seat import project_name, role_of, seat_name, session_record  # noqa: E402
 
 COMMANDS = {"checkin", "status", "checkout", "fetch-handoff", "read"}
+VALUE_FLAGS = {"--channel", "--seat", "--project", "--role", "--attach", "--id", "--limit", "--label"}
 
 
 def has_flag(argv: list[str], flag: str) -> bool:
     return flag in argv
 
 
+def find_subcommand(argv: list[str]) -> str | None:
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a
+    return None
+
+
 def main() -> None:
     argv = sys.argv[1:]
-    sub = next((a for a in argv if not a.startswith("-")), None)
+    sub = find_subcommand(argv)
     if not argv or sub not in COMMANDS:
         print(__doc__.strip())
         return

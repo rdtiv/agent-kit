@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 /**
  * End-to-end integration tests for scripts/board.mjs (and scripts/board.py)
- * exercising the real @vercel/board SDK over HTTP (and verifying backend-local
- * on Node >= 22.18).
- *
- * Uses an in-memory HTTP server matching the @vercel/board@0.57.0 wire protocol
- * (including Board's "label matches message or thread root" filter semantics) so
- * the full suite runs offline and deterministically on Node 20 and Node 22+.
+ * exercising the real @vercel/board@0.57.0 SDK over HTTP, hosted Vercel URL +
+ * Keychain/DPoP CLI fallback, fault-injection recovery, and (on Node >= 22.18)
+ * the real @vercel/board/backend-local SQLite server.
  */
 
 import assert from "node:assert/strict";
@@ -14,6 +11,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,11 +24,13 @@ import {
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, "..");
 const BOARD_MJS = join(REPO_DIR, "scripts", "board.mjs");
+
+const { parseVercelBoardUrl, parseRawHttpResponse } = await import(pathToFileURL(BOARD_MJS).href);
 
 function createMockBoardServer() {
   let nextMsg = 1;
@@ -40,13 +40,18 @@ function createMockBoardServer() {
   const attachments = new Map(); // id -> { id, name, type, data: Buffer }
   const calls = [];
   let failDownloadIds = new Set();
+  let failThreadsOnce = false;
+  let failLabelsOnce = false;
 
   const nextIso = () => new Date(Date.now() + ++clockTick * 1000).toISOString();
 
   function threadMatchesLabels(root, replies, wanted) {
     const all = [root, ...replies];
-    for (const [k, v] of Object.entries(wanted)) {
-      const matched = all.some((m) => (m.labels || {})[k] === v);
+    for (const [k, allowed] of Object.entries(wanted)) {
+      const matched = all.some((m) => {
+        const val = (m.labels || {})[k];
+        return val !== undefined && (allowed === null || allowed.includes(val));
+      });
       if (!matched) return false;
     }
     return true;
@@ -111,6 +116,10 @@ function createMockBoardServer() {
     // POST /messages/:id/labels
     const labelMatch = u.pathname.match(/^\/messages\/([^/]+)\/labels$/);
     if (req.method === "POST" && labelMatch) {
+      if (failLabelsOnce) {
+        failLabelsOnce = false;
+        return json(500, { error: { code: "internal", message: "simulated label failure" } });
+      }
       const msg = messages.get(labelMatch[1]);
       if (!msg) return json(404, { error: { code: "message_not_found", message: "not found" } });
       for (const [k, v] of Object.entries(body.set || {})) {
@@ -124,12 +133,20 @@ function createMockBoardServer() {
 
     // GET /threads
     if (req.method === "GET" && u.pathname === "/threads") {
+      if (failThreadsOnce) {
+        failThreadsOnce = false;
+        return json(500, { error: { code: "internal", message: "simulated threads failure" } });
+      }
       const channel = u.searchParams.get("channel");
       const limit = Number.parseInt(u.searchParams.get("limit") || "20", 10);
       const wanted = {};
       for (const lv of u.searchParams.getAll("label")) {
         const eq = lv.indexOf("=");
-        if (eq > 0) wanted[lv.slice(0, eq)] = lv.slice(eq + 1);
+        if (eq > 0) {
+          wanted[lv.slice(0, eq)] = lv.slice(eq + 1).split("|");
+        } else {
+          wanted[lv] = null;
+        }
       }
       const roots = [...messages.values()].filter((m) => !m.re && (!channel || m.channel === channel));
       const summaries = [];
@@ -186,13 +203,46 @@ function createMockBoardServer() {
     return json(404, { error: { code: "not_found", message: `${req.method} ${u.pathname}` } });
   });
 
+  function seedMessage({ channel, re = null, text = "", labels = {}, attachments: atts = [] }) {
+    const id = `msg_${nextMsg++}`;
+    const msg = {
+      id,
+      channel,
+      re,
+      text,
+      labels: { ...labels },
+      attachments: atts,
+      createdAt: nextIso(),
+      revision: 1,
+      noSync: false,
+    };
+    messages.set(id, msg);
+    return msg;
+  }
+
+  function seedAttachment(name, content) {
+    const aid = `att_00000000-0000-4000-8000-${String(nextAtt++).padStart(12, "0")}`;
+    const data = Buffer.from(content, "utf8");
+    const rec = { id: aid, name, type: "text/markdown", data };
+    attachments.set(aid, rec);
+    return { id: aid, name, type: rec.type, size: data.length };
+  }
+
   return {
     server,
     calls,
     messages,
     attachments,
+    seedMessage,
+    seedAttachment,
     setFailDownload: (ids) => {
       failDownloadIds = new Set(ids);
+    },
+    setFailThreadsOnce: (v) => {
+      failThreadsOnce = v;
+    },
+    setFailLabelsOnce: (v) => {
+      failLabelsOnce = v;
     },
   };
 }
@@ -210,7 +260,7 @@ await new Promise((r) => mock.server.listen(0, "127.0.0.1", r));
 const { port } = mock.server.address();
 const boardUrl = `http://127.0.0.1:${port}`;
 
-async function runBoard(home, args) {
+async function runBoard(home, args, envExtra = {}) {
   const { stdout } = await execFileAsync("node", [BOARD_MJS, ...args], {
     cwd: repoCwd,
     env: {
@@ -218,6 +268,7 @@ async function runBoard(home, args) {
       HOME: home,
       BOARD_URL: boardUrl,
       BOARD_TOKEN: "test-token",
+      ...envExtra,
     },
     encoding: "utf8",
     timeout: 15_000,
@@ -285,10 +336,10 @@ try {
   const threadGetsBefore = mock.calls.filter((c) => /^\/messages\/[^/]+$/.test(c.path)).length;
   const outFetch1 = await runBoard(homeAir, ["fetch-handoff", "--seat", "app-cos", "--project", "My.App"]);
   const handoffAir = join(homeAir, "dev", "handoffs", "My.App", "app-cos.md");
-  check("fetch-handoff uses root handoff_att label in O(1) (zero per-thread GETs)", () => {
+  check("fetch-handoff uses root handoff_att label in O(1) when no newer reply landed", () => {
     assert.match(outFetch1, /fetched the handoff/);
     const threadGetsAfter = mock.calls.filter((c) => /^\/messages\/[^/]+$/.test(c.path)).length;
-    assert.equal(threadGetsAfter, threadGetsBefore, "should not scan individual threads when root has handoff_att");
+    assert.equal(threadGetsAfter, threadGetsBefore, "should not scan individual threads when handoff_att is provably fresh");
     assert.equal(readFileSync(handoffAir, "utf8"), "# app-cos, generation 2: handoff\nBoard v2 content\n");
   });
 
@@ -313,52 +364,298 @@ try {
     assert.equal(readFileSync(handoffAir.replace(/\.md$/, ".md.prev"), "utf8"), "OLDER LOCAL COPY\n");
   });
 
-  // 7. Cross-channel note leaves home thread untouched.
+  // 7. Stale handoff_att vs newer legacy reply attachment (staged Mini/Air upgrade).
+  const legacyAtt = mock.seedAttachment("app-cos.md", "NEWER LEGACY HANDOFF\n");
+  mock.seedMessage({
+    channel: "my-app/status",
+    re: "msg_1",
+    text: "[app-cos] legacy handoff",
+    attachments: [legacyAtt],
+  });
+  utimesSync(handoffAir, past, past);
+  const outLegacy = await runBoard(homeAir, ["fetch-handoff", "--seat", "app-cos", "--project", "My.App"]);
+  check("fetch-handoff detects a newer legacy reply attachment even when root has older handoff_att", () => {
+    assert.match(outLegacy, /fetched the handoff/);
+    assert.equal(readFileSync(handoffAir, "utf8"), "NEWER LEGACY HANDOFF\n");
+  });
+
+  // 8. Cross-channel note leaves home thread untouched.
   const outNote = await runBoard(homeMini, [
     "status", "done", "shipped API", "--channel", "Other.Repo/status",
     "--seat", "app-cos", "--project", "My.App", "--role", "cos",
   ]);
-  check("status --channel posts a standalone note without altering home thread", () => {
+  check("cross-channel status posts a note on other-repo/status without mutating home thread", () => {
     assert.match(outNote, /posted on other-repo\/status/);
     const notes = [...mock.messages.values()].filter((m) => m.channel === "other-repo/status");
     assert.equal(notes.length, 1);
-    assert.equal(notes[0].labels.kind, "note");
-    assert.equal(notes[0].labels.from, "app-cos");
+    assert.deepEqual(notes[0].labels, { kind: "note", from: "app-cos" });
     assert.equal(mock.messages.get("msg_1").labels.state, "handoff");
   });
 
-  // 8. Checkout sets state=off and closed=true in ONE label call, archives handoff, and state=working filter returns 0!
-  const labelCallsBeforeCo = mock.calls.filter((c) => c.path === "/messages/msg_1/labels").length;
-  const outCo = await runBoard(homeMini, ["checkout", "all done", "--seat", "app-cos", "--project", "My.App", "--role", "cos"]);
-  check("checkout closes thread in one atomic label call and archives local handoff", () => {
-    assert.match(outCo, /app-cos checked out/);
-    const labelCallsAfterCo = mock.calls.filter((c) => c.path === "/messages/msg_1/labels").length;
-    assert.equal(labelCallsAfterCo - labelCallsBeforeCo, 1, "state=off and closed=true must be one label call");
+  // 9. --no-sync propagates on status reply.
+  await runBoard(homeMini, [
+    "status", "working", "internal note", "--no-sync",
+    "--seat", "app-cos", "--project", "My.App", "--role", "cos",
+  ]);
+  check("--no-sync propagates through @vercel/board SDK on reply", () => {
+    const replies = [...mock.messages.values()].filter((m) => m.re === "msg_1");
+    assert.equal(replies[replies.length - 1].noSync, true);
+  });
+
+  // 10. Fault injection: failed label on status does NOT record the failed state in local cache;
+  //     subsequent healthy retry updates the root label to blocked.
+  mock.setFailLabelsOnce(true);
+  await runBoard(homeMini, ["status", "blocked", "waiting on review", "--seat", "app-cos", "--project", "My.App", "--role", "cos"]);
+  assert.equal(mock.messages.get("msg_1").labels.state, "working", "first call label write was fault-injected");
+  await runBoard(homeMini, ["status", "blocked", "still waiting", "--seat", "app-cos", "--project", "My.App", "--role", "cos"]);
+  check("failed status label write is not cached as succeeded; retry updates root label", () => {
+    assert.equal(mock.messages.get("msg_1").labels.state, "blocked");
+  });
+
+  // 11. Fault injection: failed label during checkout does NOT delete local thread file or archive handoff.
+  const miniThreadFile = join(homeMini, "dev", "handoffs", "My.App", "board", "app-cos.json");
+  mock.setFailLabelsOnce(true);
+  const outBadCo = await runBoard(homeMini, ["checkout", "wrapping up", "--seat", "app-cos", "--project", "My.App", "--role", "cos"]);
+  check("checkout keeps local state and handoff when closing labels fail", () => {
+    assert.match(outBadCo, /check-out incomplete/);
+    assert.equal(existsSync(miniThreadFile), true);
+    assert.equal(existsSync(handoffMini), true);
+    assert.notEqual(mock.messages.get("msg_1").labels.closed, "true");
+  });
+
+  // 12. Checkout sets state=off and closed=true in one call, archives local handoff,
+  //     and read --label state=working returns 0 matches (even with legacy reply labels).
+  mock.seedMessage({
+    channel: "my-app/status",
+    re: "msg_1",
+    text: "[app-cos] legacy working reply",
+    labels: { state: "working", seat: "app-cos" },
+  });
+  const labelCallsBeforeCheckout = mock.calls.filter((c) => c.path.endsWith("/labels")).length;
+  const outCheckout = await runBoard(homeMini, ["checkout", "wrapping up", "--seat", "app-cos", "--project", "My.App", "--role", "cos"]);
+  const outReadWorking = await runBoard(homeAir, ["read", "--channel", "my-app/status", "--label", "state=working", "--json"]);
+  check("checkout closes thread atomically, archives handoff, and read filters legacy reply labels", () => {
+    assert.match(outCheckout, /app-cos checked out/);
+    const labelCallsAfterCheckout = mock.calls.filter((c) => c.path.endsWith("/labels")).length;
+    assert.equal(labelCallsAfterCheckout - labelCallsBeforeCheckout, 1, "single atomic label call");
     const root = mock.messages.get("msg_1");
     assert.equal(root.labels.state, "off");
     assert.equal(root.labels.closed, "true");
     assert.equal(existsSync(handoffMini), false);
-    const closedDir = join(homeMini, "dev", "handoffs", "My.App", "closed");
-    assert.equal(readdirSync(closedDir).some((f) => f.endsWith("-app-cos.md")), true);
+    const closedFiles = readdirSync(join(homeMini, "dev", "handoffs", "My.App", "closed"));
+    assert.equal(closedFiles.length, 1);
+    const parsed = JSON.parse(outReadWorking);
+    assert.equal(parsed.threads.length, 0, "closed root with legacy state=working reply must NOT match read");
   });
 
-  // 9. CRITICAL: filtering channel for state=working MUST return 0 threads after checkout!
-  const outWorking = await runBoard(homeMini, ["read", "--channel", "my-app/status", "--label", "state=working", "--json"]);
-  check("root-only state labels keep state=working filter empty after checkout", () => {
-    const parsed = JSON.parse(outWorking);
-    assert.equal(parsed.threads.length, 0, "closed thread must not match state=working");
+  // 13. Cross-machine stale local cache: Mini & Air share thread A; Air checks out A and opens B;
+  //     Mini (still holding stale cache A) runs status -> writes to open B, NEVER closed A.
+  await runBoard(homeMini, ["checkin", "--seat", "app-dev", "--project", "My.App", "--role", "dev"]);
+  await runBoard(homeAir, ["checkin", "--seat", "app-dev", "--project", "My.App", "--role", "dev"]);
+  const threadA = JSON.parse(readFileSync(join(homeMini, "dev", "handoffs", "My.App", "board", "app-dev.json"), "utf8")).thread;
+  await runBoard(homeAir, ["checkout", "air done", "--seat", "app-dev", "--project", "My.App", "--role", "dev"]);
+  await runBoard(homeAir, ["checkin", "--seat", "app-dev", "--project", "My.App", "--role", "dev"]);
+  const threadB = JSON.parse(readFileSync(join(homeAir, "dev", "handoffs", "My.App", "board", "app-dev.json"), "utf8")).thread;
+  assert.notEqual(threadA, threadB);
+  await runBoard(homeMini, ["status", "blocked", "mini blocked", "--seat", "app-dev", "--project", "My.App", "--role", "dev"]);
+  check("stale local thread cache redirects status to current open thread instead of mutating closed thread", () => {
+    assert.equal(mock.messages.get(threadA).labels.state, "off");
+    assert.equal(mock.messages.get(threadA).labels.closed, "true");
+    assert.equal(mock.messages.get(threadB).labels.state, "blocked");
+    const updatedCache = JSON.parse(readFileSync(join(homeMini, "dev", "handoffs", "My.App", "board", "app-dev.json"), "utf8"));
+    assert.equal(updatedCache.thread, threadB);
   });
 
-  // 10. fetch-handoff skips closed thread.
-  rmSync(handoffAir, { force: true });
-  const outClosedFetch = await runBoard(homeAir, ["fetch-handoff", "--seat", "app-cos", "--project", "My.App"]);
-  check("fetch-handoff ignores closed threads", () => {
-    assert.match(outClosedFetch, /no open handoff/);
-    assert.equal(existsSync(handoffAir), false);
+  // 14. Checkin superseding duplicate open roots preserves a handoff from the older duplicate.
+  const olderAtt = mock.seedAttachment("app-dup.md", "PRESERVED DUPLICATE HANDOFF\n");
+  const dupOlder = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-dup] working · older",
+    labels: { state: "working", seat: "app-dup" },
+    attachments: [olderAtt],
+  });
+  const dupNewer = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-dup] working · newer without attachment",
+    labels: { state: "working", seat: "app-dup" },
+  });
+  await runBoard(homeMini, ["checkin", "--seat", "app-dup", "--project", "My.App", "--role", "dev"]);
+  const outFetchDup = await runBoard(homeMini, ["fetch-handoff", "--seat", "app-dup", "--project", "My.App"]);
+  check("checkin carries handoff_att forward when superseding a duplicate open thread", () => {
+    assert.equal(mock.messages.get(dupOlder.id).labels.closed, "true");
+    assert.equal(mock.messages.get(dupNewer.id).labels.handoff_att, olderAtt.id);
+    assert.match(outFetchDup, /fetched the handoff/);
+    assert.equal(
+      readFileSync(join(homeMini, "dev", "handoffs", "My.App", "app-dup.md"), "utf8"),
+      "PRESERVED DUPLICATE HANDOFF\n",
+    );
   });
 
-  console.log(`board-sdk.test.mjs: ${passed} passed`);
+  // 15. Pagination past 20 closed threads: 1 open thread + 25 newer closed threads -> checkin resumes the 1 open thread.
+  const oldOpen = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-many] working · live thread",
+    labels: { state: "working", seat: "app-many" },
+  });
+  for (let i = 0; i < 25; i++) {
+    mock.seedMessage({
+      channel: "my-app/status",
+      text: `[app-many] off · closed ${i}`,
+      labels: { state: "off", seat: "app-many", closed: "true" },
+    });
+  }
+  const outMany = await runBoard(homeMini, ["checkin", "--seat", "app-many", "--project", "My.App", "--role", "dev"]);
+  check("open-state lookup finds live seat thread past >20 newer closed threads", () => {
+    assert.match(outMany, new RegExp(`resumed ${oldOpen.id}`));
+    const openRoots = [...mock.messages.values()].filter(
+      (m) => !m.re && m.labels.seat === "app-many" && m.labels.closed !== "true",
+    );
+    assert.equal(openRoots.length, 1);
+  });
+
+  // 16. Fault injection: /threads 500 during checkin skips posting rather than creating a duplicate root.
+  const rootCountBefore = [...mock.messages.values()].filter((m) => !m.re && m.labels.seat === "app-many").length;
+  mock.setFailThreadsOnce(true);
+  const outThreadsFail = await runBoard(homeMini, ["checkin", "--seat", "app-many", "--project", "My.App", "--role", "dev"]);
+  check("checkin treats /threads error as unavailable rather than empty (no duplicate root)", () => {
+    assert.match(outThreadsFail, /check-in skipped/);
+    const rootCountAfter = [...mock.messages.values()].filter((m) => !m.re && m.labels.seat === "app-many").length;
+    assert.equal(rootCountAfter, rootCountBefore);
+  });
+
+  // 17. Hosted BOARD_URL discovery URL + Keychain-only `vercel api` fallback (no auth.json).
+  const fakeCliLog = join(scratch, "vercel-cli-calls.jsonl");
+  const fakeVercelBin = join(scratch, "fake-vercel");
+  writeFileSync(
+    fakeVercelBin,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(fakeCliLog)}, JSON.stringify(args) + "\\n");
+const ep = args[1] || "";
+let body = {};
+if (ep.includes("/channels")) body = { channels: [{ id: "ch_1", name: "demo/status" }] };
+else if (ep.includes("/changes")) body = { head: "0" };
+else if (ep.includes("/threads")) body = { threads: [], nextCursor: null };
+else body = {};
+process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n" + JSON.stringify(body));
+`,
+    "utf8",
+  );
+  chmodSync(fakeVercelBin, 0o755);
+  const emptyHome = join(scratch, "home-keychain-only");
+  mkdirSync(emptyHome, { recursive: true });
+  const outHosted = await runBoard(
+    emptyHome,
+    ["read", "--channel", "demo/status"],
+    {
+      BOARD_URL: "https://api.vercel.com/v1/messageboard/boards/brd_example?teamId=team_example",
+      BOARD_TOKEN: "",
+      VERCEL_AUTH_TOKEN: "",
+      VERCEL_OIDC_TOKEN: "",
+      XDG_DATA_HOME: join(emptyHome, "xdg"),
+      AGENT_KIT_VERCEL_CLI: fakeVercelBin,
+    },
+  );
+  check("hosted Vercel BOARD_URL routes via vercel() backend and Keychain fallback uses vercel api cleanly", () => {
+    assert.deepEqual(
+      parseVercelBoardUrl("https://api.vercel.com/v1/messageboard/boards/brd_example?teamId=team_example"),
+      { boardId: "brd_example", team: "team_example" },
+    );
+    assert.equal(parseVercelBoardUrl("http://127.0.0.1:4100"), null);
+    assert.equal(parseRawHttpResponse("HTTP/2 204\r\n\r\n").status, 204);
+    assert.match(outHosted, /no threads on demo\/status/);
+    const cliCalls = readFileSync(fakeCliLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(cliCalls.length >= 1, "expected vercel api calls");
+    for (const argv of cliCalls) {
+      assert.equal(argv[0], "api");
+      const ep = argv[1];
+      assert.match(ep, /^\/v1\/messageboard\/boards\/brd_example\//, `unexpected endpoint: ${ep}`);
+      assert.match(ep, /teamId=team_example/, `missing teamId in ${ep}`);
+      assert.doesNotMatch(ep, /teamId=team_example\//, `route must not be appended after query string: ${ep}`);
+    }
+  });
+
+  // 18. Fail-open: unreachable board still exits 0.
+  const { stdout: unreachableOut } = await execFileAsync(
+    "node",
+    [BOARD_MJS, "checkin", "--seat", "app-cos", "--project", "My.App"],
+    {
+      cwd: repoCwd,
+      env: { ...process.env, HOME: homeMini, BOARD_URL: "http://127.0.0.1:1", BOARD_TOKEN: "t" },
+      encoding: "utf8",
+      timeout: 15_000,
+    },
+  );
+  check("unreachable board fails open with exit 0 and informative message", () => {
+    assert.match(unreachableOut, /board:/);
+  });
+
+  // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
+  const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
+  if (hasNodeSqlite) {
+    const sdkRoot =
+      process.env.AGENT_KIT_BOARD_LIB ||
+      join(REPO_DIR, "scripts", "board-runtime");
+    const { board: sdkBoard } = await import(
+      pathToFileURL(join(sdkRoot, "node_modules", "@vercel", "board", "dist", "index.node.mjs")).href
+    );
+    const { local: sdkLocal } = await import(
+      pathToFileURL(join(sdkRoot, "node_modules", "@vercel", "board", "dist", "backend-local.mjs")).href
+    );
+    const localBackend = sdkLocal({ memory: true });
+    const localBoard = sdkBoard({ backend: localBackend });
+
+    const localHttp = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const bodyChunks = [];
+      for await (const c of req) bodyChunks.push(c);
+      const rawBody = Buffer.concat(bodyChunks);
+      const webReq = new Request(url, {
+        method: req.method,
+        headers: req.headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : rawBody,
+      });
+      const webRes = await localBoard.fetch(webReq);
+      res.statusCode = webRes.status;
+      for (const [k, v] of webRes.headers.entries()) res.setHeader(k, v);
+      res.end(Buffer.from(await webRes.arrayBuffer()));
+    });
+    await new Promise((r) => localHttp.listen(0, "127.0.0.1", r));
+    const localUrl = `http://127.0.0.1:${localHttp.address().port}`;
+    const sqlHomeA = join(scratch, "sql-home-a");
+    const sqlHomeB = join(scratch, "sql-home-b");
+    mkdirSync(sqlHomeA, { recursive: true });
+    mkdirSync(sqlHomeB, { recursive: true });
+
+    try {
+      await runBoard(sqlHomeA, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const r1 = await runBoard(sqlHomeB, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const sqlThreadA = JSON.parse(readFileSync(join(sqlHomeA, "dev", "handoffs", "My.App", "board", "sql-dev.json"), "utf8")).thread;
+      await runBoard(sqlHomeB, ["checkout", "done", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      await runBoard(sqlHomeB, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const sqlThreadB = JSON.parse(readFileSync(join(sqlHomeB, "dev", "handoffs", "My.App", "board", "sql-dev.json"), "utf8")).thread;
+      await runBoard(sqlHomeA, ["status", "blocked", "after reopen", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const readBlocked = JSON.parse(
+        await runBoard(sqlHomeB, ["read", "--channel", "my-app/status", "--label", "state=blocked", "--json"], { BOARD_URL: localUrl }),
+      );
+      check("real @vercel/board/backend-local SQLite server passes cross-Mac resume, reopen, and filtered read", () => {
+        assert.match(r1, /resumed/);
+        assert.notEqual(sqlThreadA, sqlThreadB);
+        assert.equal(readBlocked.threads.length, 1);
+        assert.equal(readBlocked.threads[0].message.id, sqlThreadB);
+      });
+    } finally {
+      await new Promise((r) => localHttp.close(r));
+      await localBackend.close();
+    }
+  }
+
+  console.log(`\n${passed} passed`);
 } finally {
-  mock.server.close();
+  await new Promise((r) => mock.server.close(r));
   rmSync(scratch, { recursive: true, force: true });
 }

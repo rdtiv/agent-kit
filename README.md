@@ -332,7 +332,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-181 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+188 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

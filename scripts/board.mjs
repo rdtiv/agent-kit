@@ -6,13 +6,16 @@
  * Design rules (aligned with @vercel/board@0.57.0):
  * - One live thread per seat in `<repo>/status`.
  * - State labels (`state`, `seat`, `machine`, `closed`, `handoff_att`, `handoff_at`)
- *   live ONLY on the thread's root card — never on replies, because Board label
- *   filters match any message in a thread or its root.
+ *   live ONLY on the thread's root card — never on replies, because protocol/local
+ *   Board label filters match any message in a thread or its root.
  * - Replies keep the chronological trail and bump thread activity; the root card
  *   is edited in parallel so channel views always show the seat's latest status.
- * - Cross-Mac continuity: `checkin` / `status` / `checkout` recover an open
- *   `seat=<seat>` thread from Board when local state is absent or stale, so Mini
- *   and Air share one live thread until explicit `checkout`.
+ * - Cross-Mac continuity: `checkin` / `status` / `checkout` verify the live open
+ *   `seat=<seat>` thread on Board so Mini and Air never drift onto a closed thread
+ *   or create duplicate open threads.
+ * - Hosted Board compatibility: recognizes Vercel discovery URLs
+ *   (`https://api.vercel.com/v1/messageboard/boards/<id>?teamId=<team>`) and
+ *   falls back to `vercel api` when macOS Keychain-only or DPoP-bound logins are used.
  * - Fail-open: Board trouble never stops a seat; every command exits 0 and prints
  *   what went wrong.
  */
@@ -21,17 +24,19 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const STATES = new Set(["working", "blocked", "done", "handoff", "off"]);
+const OPEN_STATES = ["working", "blocked", "done", "handoff"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HANDOFFS = join(homedir(), "dev", "handoffs");
@@ -72,6 +77,23 @@ export function profileSlug(seat) {
   return p.slice(0, 32).replace(/-+$/, "") || "seat";
 }
 
+export function parseVercelBoardUrl(rawUrl) {
+  if (!rawUrl) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const m = /^\/v1\/messageboard\/boards\/([^/]+)\/?$/.exec(parsed.pathname);
+  if (parsed.origin !== "https://api.vercel.com" || !m) return null;
+  const team = parsed.searchParams.get("teamId") || parsed.searchParams.get("slug") || null;
+  return {
+    boardId: decodeURIComponent(m[1]),
+    team,
+  };
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -95,6 +117,29 @@ export function cardText(seat, state, line, info = {}) {
 
 function machineName() {
   return hostname().split(".")[0] || "local";
+}
+
+function tsMs(ts) {
+  if (!ts) return Number.NaN;
+  const n = Date.parse(String(ts));
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+function isNewerTs(a, b) {
+  if (!a) return false;
+  if (!b) return true;
+  const am = tsMs(a);
+  const bm = tsMs(b);
+  if (Number.isFinite(am) && Number.isFinite(bm)) return am > bm;
+  return String(a) > String(b);
+}
+
+function isAtOrBeforeTs(a, b) {
+  if (!a || !b) return false;
+  const am = tsMs(a);
+  const bm = tsMs(b);
+  if (Number.isFinite(am) && Number.isFinite(bm)) return am <= bm;
+  return String(a) <= String(b);
 }
 
 function projectNameFromCwd(cwd) {
@@ -178,20 +223,237 @@ async function loadBoardSdk() {
   }
 }
 
+function readDirectVercelToken() {
+  const envToken =
+    process.env.BOARD_TOKEN?.trim() ||
+    process.env.VERCEL_AUTH_TOKEN?.trim() ||
+    process.env.VERCEL_OIDC_TOKEN?.trim();
+  if (envToken) {
+    return { token: envToken, explicit: Boolean(process.env.BOARD_TOKEN?.trim()) };
+  }
+  const home = homedir();
+  const candidates = [
+    process.env.XDG_DATA_HOME ? join(process.env.XDG_DATA_HOME, "com.vercel.cli", "auth.json") : null,
+    join(home, "Library", "Application Support", "com.vercel.cli", "auth.json"),
+    join(home, ".local", "share", "com.vercel.cli", "auth.json"),
+  ].filter(Boolean);
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (typeof parsed?.token === "string" && parsed.token.trim()) {
+        return { token: parsed.token.trim(), explicit: false };
+      }
+    } catch {
+      // keep trying
+    }
+  }
+  return { token: null, explicit: false };
+}
+
+export function parseRawHttpResponse(raw) {
+  const text = String(raw || "");
+  if (!/^HTTP\/\S+\s+\d{3}/i.test(text)) return null;
+  const crlf = text.indexOf("\r\n\r\n");
+  const lf = text.indexOf("\n\n");
+  let sepIdx = -1;
+  let sepLen = 0;
+  if (crlf !== -1 && (lf === -1 || crlf < lf)) {
+    sepIdx = crlf;
+    sepLen = 4;
+  } else if (lf !== -1) {
+    sepIdx = lf;
+    sepLen = 2;
+  }
+  const headText = sepIdx === -1 ? text : text.slice(0, sepIdx);
+  const bodyText = sepIdx === -1 ? "" : text.slice(sepIdx + sepLen);
+  const lines = headText.split(/\r?\n/);
+  const statusMatch = /^HTTP\/\S+\s+(\d{3})(?:\s+(.*))?$/i.exec(lines[0] || "");
+  if (!statusMatch) return null;
+  const status = Number.parseInt(statusMatch[1], 10);
+  const headers = new Headers();
+  for (let i = 1; i < lines.length; i++) {
+    const colon = lines[i].indexOf(":");
+    if (colon <= 0) continue;
+    const key = lines[i].slice(0, colon).trim();
+    const val = lines[i].slice(colon + 1).trim();
+    if (key) headers.append(key, val);
+  }
+  const nullBody = status === 204 || status === 205 || status === 304;
+  return new Response(nullBody ? null : bodyText, { status, headers });
+}
+
+function vercelCliFetch(parsedUrl, init = {}) {
+  const method = String(init.method || "GET").toUpperCase();
+  const endpoint = `${parsedUrl.pathname}${parsedUrl.search}`;
+  const args = ["api", endpoint, "-X", method, "-i", "--raw", "--non-interactive"];
+  const hdrs = new Headers(init.headers || {});
+  for (const [k, v] of hdrs.entries()) {
+    const lower = k.toLowerCase();
+    if (lower === "authorization" || lower === "host" || lower === "content-length") continue;
+    args.push("-H", `${k}: ${v}`);
+  }
+  const hasBody = init.body !== undefined && init.body !== null;
+  if (hasBody) {
+    args.push("--input", "-");
+  }
+  const bin = process.env.AGENT_KIT_VERCEL_CLI?.trim() || "vercel";
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      bin,
+      args,
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024, encoding: "utf8" },
+      (err, stdout, stderr) => {
+        const parsed = parseRawHttpResponse(stdout);
+        if (parsed) {
+          resolvePromise(parsed);
+          return;
+        }
+        if (!err) {
+          resolvePromise(
+            new Response(stdout || "", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+          return;
+        }
+        const errParsed = parseRawHttpResponse(stderr);
+        if (errParsed) {
+          resolvePromise(errParsed);
+          return;
+        }
+        if (err.code === "ENOENT") {
+          resolvePromise(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "not_logged_in",
+                  message: "You're not logged in to Vercel (no auth.json and vercel CLI not on PATH).",
+                },
+              }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            ),
+          );
+          return;
+        }
+        const detail = String(stderr || err.message || "vercel api failed").trim().slice(0, 300);
+        const status = /401|not logged in|unauthorized|login/i.test(detail) ? 401 : 502;
+        resolvePromise(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: status === 401 ? "not_logged_in" : "vercel_cli_error",
+                message: detail,
+              },
+            }),
+            { status, headers: { "content-type": "application/json" } },
+          ),
+        );
+      },
+    );
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      if (hasBody) {
+        const payload = typeof init.body === "string" ? init.body : Buffer.from(init.body);
+        child.stdin.end(payload);
+      } else {
+        child.stdin.end();
+      }
+    }
+  });
+}
+
+function createVercelFetch({ boardId = null } = {}) {
+  let useCli = false;
+  return async (input, init = {}) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    const parsed = new URL(urlStr);
+    const method = String(init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+
+    // If BOARD_URL named a specific Vercel board ID (`.../boards/<id>?teamId=...`),
+    // short-circuit defaultBoardId discovery so SDK routes every call to that board ID.
+    if (
+      boardId &&
+      method === "GET" &&
+      parsed.pathname === "/v1/messageboard/boards" &&
+      !parsed.searchParams.has("name") &&
+      !parsed.searchParams.has("cursor")
+    ) {
+      return new Response(JSON.stringify({ defaultBoardId: boardId }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    if (!useCli) {
+      const { token, explicit } = readDirectVercelToken();
+      if (token) {
+        const headers = new Headers(init.headers || {});
+        if (!headers.has("authorization")) {
+          headers.set("authorization", `Bearer ${token}`);
+        }
+        const res = await globalThis.fetch(input, { ...init, headers });
+        // A DPoP-bound or Keychain-refreshed macOS login returns 401 on plain Bearer.
+        if (res.status !== 401 || explicit) {
+          return res;
+        }
+        await res.body?.cancel().catch(() => {});
+        useCli = true;
+      } else {
+        // No auth.json on disk (e.g. macOS Keychain-only `vercel login`): delegate to `vercel api`.
+        useCli = true;
+      }
+    }
+
+    return vercelCliFetch(parsed, init);
+  };
+}
+
 async function openBoard() {
   const sdk = await loadBoardSdk();
   if (!sdk?.board) {
-    console.log(
-      "board: @vercel/board SDK is not installed (run ./install.sh to install ~/.claude/lib/board)",
-    );
+    const localManifest = join(SCRIPT_DIR, "board-runtime", "package.json");
+    const hint = existsSync(localManifest)
+      ? `run ./install.sh or npm ci --omit=dev --prefix ${join(SCRIPT_DIR, "board-runtime")}`
+      : "run ./install.sh to install ~/.claude/lib/board";
+    console.log(`board: @vercel/board SDK is not installed (${hint})`);
     return null;
   }
-  const url = process.env.BOARD_URL?.trim();
-  const team = process.env.BOARD_SCOPE?.trim();
-  const name = process.env.BOARD_NAME?.trim();
+
+  const rawUrl = process.env.BOARD_URL?.trim() || "";
+  const vercelUrl = parseVercelBoardUrl(rawUrl);
+  const team = vercelUrl?.team || process.env.BOARD_SCOPE?.trim() || "";
+  const name = process.env.BOARD_NAME?.trim() || "";
+  const inGhActions = Boolean(
+    process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+  );
+
+  // Case 1: Non-Vercel BOARD_URL (local `vb serve`, custom self-hosted Board, test server).
+  if (rawUrl && !vercelUrl) {
+    const opts = {};
+    if (name) opts.name = name;
+    return sdk.board(opts);
+  }
+
+  // Case 2: Hosted Vercel Board (either BOARD_URL is a Vercel discovery URL, or no BOARD_URL).
   const opts = {};
-  if (!url && team) opts.team = team;
-  if (name) opts.name = name;
+  if (team) opts.team = team;
+  if (name && !vercelUrl?.boardId) opts.name = name;
+  if (!inGhActions || vercelUrl?.boardId) {
+    opts.fetch = createVercelFetch({ boardId: vercelUrl?.boardId || null });
+  }
+
+  if (vercelUrl) {
+    // Temporarily hide BOARD_URL so sdk.board() selects the hosted vercel() backend rather than http().
+    const prevUrl = process.env.BOARD_URL;
+    delete process.env.BOARD_URL;
+    try {
+      return sdk.board(opts);
+    } finally {
+      if (prevUrl !== undefined) process.env.BOARD_URL = prevUrl;
+    }
+  }
   return sdk.board(opts);
 }
 
@@ -202,26 +464,107 @@ function errMsg(err) {
   return `${msg}${hint}`.slice(0, 260);
 }
 
-function isOpenSeatThread(t) {
+function isOpenSeatThread(t, seat) {
   const root = t?.message;
   if (!root?.id) return false;
   const labels = root.labels || {};
+  if (seat && labels.seat !== seat) return false;
   return labels.closed !== "true" && labels.state !== "off";
 }
 
-async function listSeatThreads(b, channel, seat) {
-  try {
-    const res = await b.threads({ channel, label: { seat }, limit: 20 });
-    return Array.isArray(res?.threads) ? res.threads : [];
-  } catch {
-    return [];
+function rootMatchesLabels(t, wantedLabels) {
+  const labels = t?.message?.labels || {};
+  for (const [k, v] of Object.entries(wantedLabels)) {
+    if (labels[k] !== v) return false;
   }
+  if (wantedLabels.state && wantedLabels.state !== "off" && labels.closed === "true") {
+    return false;
+  }
+  return true;
 }
 
 async function findOpenSeatThreads(b, channel, seat) {
-  const threads = await listSeatThreads(b, channel, seat);
-  // Board returns threads with latest activity last; return newest first.
-  return threads.filter(isOpenSeatThread).reverse();
+  try {
+    // Query open states first so hundreds of closed (`state=off`) threads never crowd out live ones.
+    const openRes = await b.threads({
+      channel,
+      label: { seat, state: OPEN_STATES },
+      limit: 100,
+    });
+    const openRaw = Array.isArray(openRes?.threads) ? openRes.threads : [];
+    const open = openRaw.filter((t) => isOpenSeatThread(t, seat));
+    if (open.length > 0) {
+      return { ok: true, threads: open.reverse() };
+    }
+
+    // Fallback for legacy open threads that carry `seat=<seat>` without a standard open `state`.
+    const allRes = await b.threads({
+      channel,
+      label: { seat },
+      limit: 100,
+    });
+    const allRaw = Array.isArray(allRes?.threads) ? allRes.threads : [];
+    const fallback = allRaw.filter((t) => isOpenSeatThread(t, seat));
+    return { ok: true, threads: fallback.reverse() };
+  } catch (error) {
+    return { ok: false, threads: [], error };
+  }
+}
+
+async function findLatestHandoffForThreads(b, openThreads, seat) {
+  const expectedName = `${seat}.md`;
+  let best = null; // { when: string, attId: string }
+  const needsScan = [];
+
+  for (const t of openThreads) {
+    const root = t?.message;
+    if (!root?.id) continue;
+    const labels = root.labels || {};
+    const attId = labels.handoff_att;
+    const handoffAt = labels.handoff_at || "";
+
+    if (attId) {
+      const candidateWhen = handoffAt || root.createdAt || "";
+      if (!best || isNewerTs(candidateWhen, best.when)) {
+        best = { when: candidateWhen, attId };
+      }
+    }
+
+    // O(1) fast path is provably fresh only when no reply landed after `handoff_at`.
+    // If a legacy client posted a newer reply with `<seat>.md`, `t.last.createdAt > handoff_at`
+    // triggers a targeted thread scan so we never serve a stale handoff.
+    const latestReplyAt = t?.last?.createdAt || "";
+    const provablyFresh =
+      Boolean(attId && handoffAt) &&
+      ((t?.replies || 0) === 0 || !latestReplyAt || isAtOrBeforeTs(latestReplyAt, handoffAt));
+
+    if (!provablyFresh) {
+      needsScan.push(root.id);
+    }
+  }
+
+  if (needsScan.length > 0) {
+    const fetched = await Promise.allSettled(needsScan.map((id) => b.thread(id)));
+    for (const r of fetched) {
+      if (r.status !== "fulfilled" || !r.value) continue;
+      const msgs = [
+        r.value.message,
+        ...(Array.isArray(r.value.replies) ? r.value.replies : []),
+      ];
+      for (const msg of msgs) {
+        if (!msg || !Array.isArray(msg.attachments)) continue;
+        for (const att of msg.attachments) {
+          if (att?.name !== expectedName || typeof att.id !== "string") continue;
+          const when = String(msg.createdAt || "");
+          if (!best || isNewerTs(when, best.when)) {
+            best = { when, attId: att.id };
+          }
+        }
+      }
+    }
+  }
+
+  return best;
 }
 
 function formatThreadSummary(t) {
@@ -229,7 +572,8 @@ function formatThreadSummary(t) {
   if (!m) return "";
   const firstLine = String(m.text || "").split("\n")[0];
   const state = m.labels?.state ? ` [${m.labels.state}]` : "";
-  const replies = typeof t.replies === "number" ? ` (${t.replies} ${t.replies === 1 ? "reply" : "replies"})` : "";
+  const replies =
+    typeof t.replies === "number" ? ` (${t.replies} ${t.replies === 1 ? "reply" : "replies"})` : "";
   return `  ${m.id}${state} ${firstLine}${replies}`;
 }
 
@@ -316,27 +660,48 @@ async function cmdCheckin(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
-  const openThreads = await findOpenSeatThreads(b, channel, seat);
+  const lookup = await findOpenSeatThreads(b, channel, seat);
+  if (!lookup.ok) {
+    console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
+    return;
+  }
+  const openThreads = lookup.threads;
   let threadId = null;
 
   if (openThreads.length > 0) {
     // Reuse the newest open thread (works seamlessly across Mini <-> Air and restarts).
-    const primary = openThreads[0].message;
+    const primaryThread = openThreads[0];
+    const primary = primaryThread.message;
     threadId = primary.id;
     const prevLabels = primary.labels || {};
     const labelSet = {};
     if (prevLabels.state !== "working") labelSet.state = "working";
     if (prevLabels.machine !== machine) labelSet.machine = machine;
 
+    // Preserve any newer handoff from duplicate open threads before superseding them.
+    const dups = openThreads.slice(1);
+    if (dups.length > 0) {
+      const [primaryHandoff, dupHandoff] = await Promise.all([
+        findLatestHandoffForThreads(b, [primaryThread], seat),
+        findLatestHandoffForThreads(b, dups, seat),
+      ]);
+      if (dupHandoff && (!primaryHandoff || isNewerTs(dupHandoff.when, primaryHandoff.when))) {
+        labelSet.handoff_att = dupHandoff.attId;
+        labelSet.handoff_at = dupHandoff.when || new Date().toISOString();
+      }
+    }
+
     const ops = [
       client.reply(threadId, { text: `[${seat}] checked in on ${machine}` }),
       client.edit(threadId, text),
     ];
+    let labelIdx = -1;
     if (Object.keys(labelSet).length > 0) {
+      labelIdx = ops.length;
       ops.push(client.label(threadId, { set: labelSet }));
     }
     // Close any extra stale open duplicates so each seat has only one open thread.
-    for (const dup of openThreads.slice(1)) {
+    for (const dup of dups) {
       ops.push(
         client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
         client.edit(dup.message.id, cardText(seat, "off", "superseded by new check-in", me)),
@@ -347,7 +712,16 @@ async function cmdCheckin(ctx) {
     if (failed) {
       console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
     }
-    writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
+    const labelOk = labelIdx === -1 || results[labelIdx].status === "fulfilled";
+    const recordedState = labelOk ? "working" : prevLabels.state || "working";
+    writeThreadFile(tf, {
+      channel,
+      thread: threadId,
+      at: stamp,
+      role,
+      machine,
+      state: recordedState,
+    });
     console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
   } else {
     try {
@@ -372,7 +746,7 @@ async function cmdCheckin(ctx) {
 }
 
 async function cmdStatus(ctx) {
-  const { args, opts, channel, explicit, home, elsewhere, seat, role, machine, known, tf, dry } = ctx;
+  const { args, opts, channel, home, elsewhere, seat, role, machine, known, tf, dry } = ctx;
   const state = args[1] || "";
   const line = args[2] || "";
   if (!STATES.has(state) || !line) {
@@ -380,9 +754,8 @@ async function cmdStatus(ctx) {
     return;
   }
 
-  const attachFile = opts.attach && existsSync(opts.attach) && statSync(opts.attach).isFile()
-    ? opts.attach
-    : null;
+  const attachFile =
+    opts.attach && existsSync(opts.attach) && statSync(opts.attach).isFile() ? opts.attach : null;
   if (opts.attach && !attachFile) {
     console.log(`board: ${opts.attach} is not a file, so the post goes without it`);
   }
@@ -444,17 +817,33 @@ async function cmdStatus(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
-  // Recover open thread from Board if this machine has no local state yet.
+  // Verify the live open thread on Board so a stale local cache from another Mac's
+  // checkout/checkin never writes onto a closed thread or leaves the active root stale.
+  let prevState = known.state || null;
   let remoteMachine = null;
-  if (!threadId) {
-    const openThreads = await findOpenSeatThreads(b, home, seat);
-    if (openThreads.length > 0) {
-      threadId = openThreads[0].message.id;
-      known.state = openThreads[0].message.labels?.state;
-      remoteMachine = openThreads[0].message.labels?.machine || null;
+  const lookup = await findOpenSeatThreads(b, home, seat);
+  if (lookup.ok) {
+    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+    if (liveMatch) {
+      prevState = liveMatch.message.labels?.state || null;
+      remoteMachine = liveMatch.message.labels?.machine || null;
+    } else if (lookup.threads.length > 0) {
+      const live = lookup.threads[0].message;
+      threadId = live.id;
+      prevState = live.labels?.state || null;
+      remoteMachine = live.labels?.machine || null;
+      info.machine = machine;
+    } else {
+      // Cached thread was closed elsewhere; start a fresh open thread.
+      threadId = null;
+      prevState = null;
       info.machine = machine;
     }
+  } else if (!threadId) {
+    console.log(`board: status skipped (could not check open threads: ${errMsg(lookup.error)})`);
+    return;
   }
+
   const liveCard = cardText(seat, state, line, info);
 
   let uploaded = null;
@@ -509,9 +898,10 @@ async function cmdStatus(ctx) {
   };
 
   const labelSet = {};
-  if (known.state !== state) labelSet.state = state;
+  if (prevState !== state) labelSet.state = state;
   if (remoteMachine && remoteMachine !== machine) labelSet.machine = machine;
 
+  let labelOk = true;
   if (uploaded) {
     // When attaching a handoff, post the reply first so handoff_at matches its exact timestamp.
     let replyMsg;
@@ -526,10 +916,15 @@ async function cmdStatus(ctx) {
       labelSet.handoff_at = replyMsg?.createdAt || new Date().toISOString();
     }
     const updateOps = [client.edit(threadId, liveCard)];
+    let labelIdx = -1;
     if (Object.keys(labelSet).length > 0) {
+      labelIdx = updateOps.length;
       updateOps.push(client.label(threadId, { set: labelSet }));
     }
     const settled = await Promise.allSettled(updateOps);
+    if (labelIdx !== -1 && settled[labelIdx].status === "rejected") {
+      labelOk = false;
+    }
     for (const r of settled) {
       if (r.status === "rejected") {
         console.log(`board: could not update the card: ${errMsg(r.reason)}`);
@@ -538,15 +933,20 @@ async function cmdStatus(ctx) {
   } else {
     // No attachment: run reply, card edit, and conditional label update in parallel.
     const ops = [client.reply(threadId, replyOpts), client.edit(threadId, liveCard)];
+    let labelIdx = -1;
     if (Object.keys(labelSet).length > 0) {
+      labelIdx = ops.length;
       ops.push(client.label(threadId, { set: labelSet }));
     }
-    const [replyRes, ...rest] = await Promise.allSettled(ops);
-    if (replyRes.status === "rejected") {
-      console.log(`board: post failed: ${errMsg(replyRes.reason)}`);
+    const settled = await Promise.allSettled(ops);
+    if (settled[0].status === "rejected") {
+      console.log(`board: post failed: ${errMsg(settled[0].reason)}`);
       return;
     }
-    for (const r of rest) {
+    if (labelIdx !== -1 && settled[labelIdx].status === "rejected") {
+      labelOk = false;
+    }
+    for (const r of settled.slice(1)) {
       if (r.status === "rejected") {
         console.log(`board: could not update the card: ${errMsg(r.reason)}`);
       }
@@ -559,7 +959,7 @@ async function cmdStatus(ctx) {
     at: known.at || formatClock(),
     role: info.role,
     machine,
-    state,
+    state: labelOk ? state : prevState || known.state || "working",
   });
   console.log(`board: ${state} posted`);
 }
@@ -607,26 +1007,57 @@ async function cmdCheckout(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
-  if (!threadId) {
-    const openThreads = await findOpenSeatThreads(b, home, seat);
-    if (openThreads.length > 0) threadId = openThreads[0].message.id;
+  let extraOpen = [];
+  const lookup = await findOpenSeatThreads(b, home, seat);
+  if (lookup.ok) {
+    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+    if (liveMatch) {
+      extraOpen = lookup.threads.filter((t) => t.message.id !== threadId);
+    } else if (lookup.threads.length > 0) {
+      threadId = lookup.threads[0].message.id;
+      extraOpen = lookup.threads.slice(1);
+    } else if (threadId) {
+      // Locally cached thread was already closed on another Mac.
+      try {
+        unlinkSync(tf);
+      } catch {
+        // already absent
+      }
+      archiveLocalHandoff(project, seat);
+      console.log(`board: ${seat} already checked out`);
+      return;
+    } else {
+      threadId = null;
+    }
+  } else if (!threadId) {
+    console.log(`board: check-out skipped (could not check open threads: ${errMsg(lookup.error)})`);
+    return;
   }
 
   if (threadId) {
-    const [replyRes, editRes, labelRes] = await Promise.allSettled([
+    const ops = [
       client.reply(threadId, { text: `[${seat}] ${line} · ${stamp}` }),
       client.edit(threadId, card),
       client.label(threadId, { set: { state: "off", closed: "true" } }),
-    ]);
-    if (replyRes.status === "rejected" && labelRes.status === "rejected") {
-      console.log(`board: check-out failed: ${errMsg(replyRes.reason)}`);
-      return;
+    ];
+    for (const dup of extraOpen) {
+      ops.push(
+        client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
+        client.edit(dup.message.id, card),
+      );
     }
+    const [replyRes, editRes, labelRes] = await Promise.allSettled(ops);
     if (editRes.status === "rejected") {
       console.log(`board: could not update the card: ${errMsg(editRes.reason)}`);
     }
     if (labelRes.status === "rejected") {
-      console.log(`board: could not close the thread labels: ${errMsg(labelRes.reason)}`);
+      console.log(
+        `board: check-out incomplete: could not close the thread labels (${errMsg(labelRes.reason)}); keeping local state`,
+      );
+      return;
+    }
+    if (replyRes.status === "rejected") {
+      console.log(`board: check-out closed the thread, but the reply failed: ${errMsg(replyRes.reason)}`);
     }
   } else {
     try {
@@ -654,7 +1085,7 @@ async function cmdFetchHandoff(ctx) {
   const localPath = join(HANDOFFS, project, `${seat}.md`);
 
   if (dry) {
-    console.log(`would read ${channel} label=seat=${seat} limit=20`);
+    console.log(`would read ${channel} label=seat=${seat} limit=100`);
     console.log(`would download latest open ${seat}.md into ${localPath} (atomic temp-file swap)`);
     return;
   }
@@ -662,49 +1093,13 @@ async function cmdFetchHandoff(ctx) {
   const b = await openBoard();
   if (!b) return;
 
-  let threads;
-  try {
-    const res = await b.threads({ channel, label: { seat }, limit: 20 });
-    threads = Array.isArray(res?.threads) ? res.threads : [];
-  } catch (err) {
-    console.log(`board: could not read ${channel}: ${errMsg(err)}`);
+  const lookup = await findOpenSeatThreads(b, channel, seat);
+  if (!lookup.ok) {
+    console.log(`board: could not read ${channel}: ${errMsg(lookup.error)}`);
     return;
   }
 
-  const openRoots = threads
-    .map((t) => t?.message)
-    .filter((m) => m?.id && (m.labels || {}).closed !== "true");
-
-  // Fast path: O(1) lookup from root labels stamped on upload (`handoff_att` + `handoff_at`).
-  let best = null; // { when: string, attId: string }
-  for (const root of openRoots) {
-    const attId = root.labels?.handoff_att;
-    const when = root.labels?.handoff_at || root.createdAt || "";
-    if (attId && (!best || when > best.when)) {
-      best = { when, attId };
-    }
-  }
-
-  // Legacy fallback: threads written before `handoff_att` root labels existed.
-  if (!best && openRoots.length > 0) {
-    const expectedName = `${seat}.md`;
-    const fetched = await Promise.allSettled(openRoots.map((r) => b.thread(r.id)));
-    for (const r of fetched) {
-      if (r.status !== "fulfilled" || !r.value) continue;
-      const msgs = [r.value.message, ...(Array.isArray(r.value.replies) ? r.value.replies : [])];
-      for (const msg of msgs) {
-        if (!msg || !Array.isArray(msg.attachments)) continue;
-        for (const att of msg.attachments) {
-          if (att?.name !== expectedName || typeof att.id !== "string") continue;
-          const when = String(msg.createdAt || "");
-          if (!best || when > best.when) {
-            best = { when, attId: att.id };
-          }
-        }
-      }
-    }
-  }
-
+  const best = await findLatestHandoffForThreads(b, lookup.threads, seat);
   if (!best) {
     console.log(`board: no open handoff for ${seat} on ${channel}`);
     return;
@@ -766,11 +1161,17 @@ async function cmdRead(ctx) {
       ...(labelPairs.length ? { label: opts.labels } : {}),
       limit: opts.limit,
     });
+    const rawList = Array.isArray(res?.threads) ? res.threads : [];
+    // Post-filter root labels so local SQLite backends (which match reply labels too)
+    // behave identically to hosted Board when legacy replies carry stale state/seat labels.
+    const list = labelPairs.length
+      ? rawList.filter((t) => rootMatchesLabels(t, opts.labels))
+      : rawList;
+
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      console.log(JSON.stringify({ ...res, threads: list }, null, 2));
       return;
     }
-    const list = Array.isArray(res?.threads) ? res.threads : [];
     if (!list.length) {
       console.log(`board: no threads on ${channel}`);
       return;
@@ -844,9 +1245,17 @@ export async function main(rawArgv = process.argv.slice(2)) {
   else if (sub === "checkout") await cmdCheckout(ctx);
 }
 
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 const isMain =
-  process.argv[1] &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url));
 
 if (isMain) {
   main().catch((err) => {

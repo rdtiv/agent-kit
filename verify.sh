@@ -20,6 +20,7 @@ ok()  { echo "  PASS  $1"; passes=$((passes + 1)); }
 bad() { echo "  FAIL  $1"; fail=$((fail + 1)); }
 
 SCRATCH="$(mktemp -d)"
+SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -73,6 +74,10 @@ gg "allow status on restore.py path" allow "$R" 'git status src/restore.py'
 gg "allow clean -ndf dry-run"        allow "$R" 'git clean -ndf'
 gg "allow cd worktree && reset"      allow "$R" "cd $W && git reset --hard"
 gg "deny  cd worktree then main"     deny  "$R" "cd $W && cd $R && git reset --hard"
+gg "deny  cd worktree || reset"      deny  "$R" "cd $W || git reset --hard"
+gg "deny  cd worktree ; reset"       deny  "$R" "cd $W; git reset --hard"
+gg "deny  cd worktree newline reset" deny  "$R" $'cd /tmp/gone\ngit reset --hard'
+gg "deny  cd main && false || reset" deny  "$W" "cd $R && false || git reset --hard"
 gg "allow heredoc with git reset"    allow "$R" $'cat <<\'EOF\'\ngit reset --hard\nEOF'
 
 # ---------------------------------------------------------------------------
@@ -373,6 +378,13 @@ printf '%s' "$BO" | grep -q 'would edit msg_O ' && ! printf '%s' "$BO" | grep -q
 BO=$(bp checkout)
 printf '%s' "$BO" | grep -q 'would edit msg_T \[proj-cos\] off · checked out' && printf '%s' "$BO" | grep -q 'would label msg_T state=off closed=true' \
   && ok "check-out sets the card to off and closes in one label call" || bad "checkout card: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" --seat proj-cos checkin --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would post my-repo/status ' \
+  && ok "board.py accepts flags before the subcommand" || bad "flags before subcommand: $BO"
+ln -s "$DIR/scripts/board.mjs" "$SCRATCH/board-link.mjs"
+BO=$(HOME="$SNH" node "$SCRATCH/board-link.mjs" read --channel demo/status --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would read demo/status' \
+  && ok "board.mjs runs when invoked via a symlink" || bad "symlink board.mjs: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
@@ -833,6 +845,11 @@ if [ -f "$DIR/sync-repo.sh" ]; then
     ok "sync-repo delivered scripts/landed.sh, executable"
   else
     bad "scripts/landed.sh did not reach the downstream repo — the worktree check would dangle"
+  fi
+  if [ -f "$DOWN/.claude/scripts/board-runtime/package.json" ] && [ -f "$DOWN/.claude/scripts/board-runtime/package-lock.json" ]; then
+    ok "sync-repo delivered scripts/board-runtime manifest and lockfile"
+  else
+    bad "scripts/board-runtime did not reach the downstream repo"
   fi
 
   # A repo that tracks .claude/hooks/ gives every mission worktree its own copy.
