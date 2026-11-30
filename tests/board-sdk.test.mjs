@@ -523,7 +523,54 @@ try {
     assert.equal(rootCountAfter, rootCountBefore);
   });
 
+  // 16b. Failed primary handoff carry-forward during checkin does NOT close the duplicate donor thread.
+  const donorAtt = mock.seedAttachment("app-donor.md", "DONOR HANDOFF MUST SURVIVE\n");
+  const donorOlder = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-donor] working · older donor",
+    labels: { state: "working", seat: "app-donor" },
+    attachments: [donorAtt],
+  });
+  const donorNewer = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-donor] working · newer primary",
+    labels: { state: "working", seat: "app-donor" },
+  });
+  mock.setFailLabelsOnce(true);
+  await runBoard(homeMini, ["checkin", "--seat", "app-donor", "--project", "My.App", "--role", "dev"]);
+  check("checkin leaves duplicate donor open if primary handoff-pointer label write fails", () => {
+    assert.notEqual(mock.messages.get(donorOlder.id).labels.closed, "true");
+    assert.equal(mock.messages.get(donorOlder.id).labels.state, "working");
+    assert.equal(mock.messages.get(donorNewer.id).labels.handoff_att, undefined);
+  });
+
+  // 16c. Failed /threads lookup does NOT mutate unvalidated cached thread on status or checkout.
+  const staleCacheThread = mock.seedMessage({
+    channel: "my-app/status",
+    text: "[app-stale] off · already closed",
+    labels: { state: "off", seat: "app-stale", closed: "true" },
+  });
+  const staleCacheFile = join(homeMini, "dev", "handoffs", "My.App", "board", "app-stale.json");
+  mkdirSync(dirname(staleCacheFile), { recursive: true });
+  writeFileSync(
+    staleCacheFile,
+    JSON.stringify({ channel: "my-app/status", thread: staleCacheThread.id, at: "09:00", role: "dev", machine: "mini", state: "working" }),
+    "utf8",
+  );
+  mock.setFailThreadsOnce(true);
+  const outStaleStatus = await runBoard(homeMini, ["status", "blocked", "must skip", "--seat", "app-stale", "--project", "My.App", "--role", "dev"]);
+  mock.setFailThreadsOnce(true);
+  const outStaleCheckout = await runBoard(homeMini, ["checkout", "must skip", "--seat", "app-stale", "--project", "My.App", "--role", "dev"]);
+  check("status and checkout skip instead of mutating unvalidated cached thread when /threads fails", () => {
+    assert.match(outStaleStatus, /status skipped/);
+    assert.match(outStaleCheckout, /check-out skipped/);
+    assert.equal(mock.messages.get(staleCacheThread.id).labels.state, "off");
+    assert.equal(mock.messages.get(staleCacheThread.id).revision, 1);
+    assert.ok(existsSync(staleCacheFile));
+  });
+
   // 17. Hosted BOARD_URL discovery URL + Keychain-only `vercel api` fallback (no auth.json).
+  //     Fake `vercel` emits the REAL `vercel@50.28.0 api -i` wire format: `HTTP 200 OK\n...`.
   const fakeCliLog = join(scratch, "vercel-cli-calls.jsonl");
   const fakeVercelBin = join(scratch, "fake-vercel");
   writeFileSync(
@@ -538,7 +585,7 @@ if (ep.includes("/channels")) body = { channels: [{ id: "ch_1", name: "demo/stat
 else if (ep.includes("/changes")) body = { head: "0" };
 else if (ep.includes("/threads")) body = { threads: [], nextCursor: null };
 else body = {};
-process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n" + JSON.stringify(body));
+process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON.stringify(body) + "\\n");
 `,
     "utf8",
   );
@@ -557,12 +604,14 @@ process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n
       AGENT_KIT_VERCEL_CLI: fakeVercelBin,
     },
   );
-  check("hosted Vercel BOARD_URL routes via vercel() backend and Keychain fallback uses vercel api cleanly", () => {
+  check("hosted Vercel BOARD_URL routes via vercel() backend and Keychain fallback parses real `HTTP 200 OK` + passes --scope", () => {
     assert.deepEqual(
       parseVercelBoardUrl("https://api.vercel.com/v1/messageboard/boards/brd_example?teamId=team_example"),
       { boardId: "brd_example", team: "team_example" },
     );
     assert.equal(parseVercelBoardUrl("http://127.0.0.1:4100"), null);
+    assert.equal(parseVercelBoardUrl("https://api.vercel.com/v1/messageboard/boards/%E0%A4%A"), null);
+    assert.equal(parseRawHttpResponse("HTTP 200 OK\ncontent-type: application/json\n\n{\"ok\":true}\n").status, 200);
     assert.equal(parseRawHttpResponse("HTTP/2 204\r\n\r\n").status, 204);
     assert.match(outHosted, /no threads on demo\/status/);
     const cliCalls = readFileSync(fakeCliLog, "utf8")
@@ -576,6 +625,8 @@ process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n
       assert.match(ep, /^\/v1\/messageboard\/boards\/brd_example\//, `unexpected endpoint: ${ep}`);
       assert.match(ep, /teamId=team_example/, `missing teamId in ${ep}`);
       assert.doesNotMatch(ep, /teamId=team_example\//, `route must not be appended after query string: ${ep}`);
+      const scopeIdx = argv.indexOf("--scope");
+      assert.ok(scopeIdx !== -1 && argv[scopeIdx + 1] === "team_example", `missing --scope team_example in ${JSON.stringify(argv)}`);
     }
   });
 
@@ -606,8 +657,13 @@ process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n
     const { local: sdkLocal } = await import(
       pathToFileURL(join(sdkRoot, "node_modules", "@vercel", "board", "dist", "backend-local.mjs")).href
     );
-    const localBackend = sdkLocal({ memory: true });
-    const localBoard = sdkBoard({ backend: localBackend });
+    const sqlDataDir = join(scratch, "sql-board-data");
+    mkdirSync(sqlDataDir, { recursive: true });
+    const localBackend = sdkLocal({ dir: sqlDataDir });
+    const localBoard = sdkBoard({
+      backend: localBackend,
+      authenticate: () => ({ id: "test:user:tester", kind: "person", handle: "tester" }),
+    });
 
     const localHttp = http.createServer(async (req, res) => {
       const url = new URL(req.url, "http://127.0.0.1");
@@ -632,9 +688,19 @@ process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n
     mkdirSync(sqlHomeB, { recursive: true });
 
     try {
-      await runBoard(sqlHomeA, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const sqlInA = await runBoard(sqlHomeA, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      assert.match(sqlInA, /checked in on my-app\/status/, `SQLite checkin A failed: ${sqlInA}`);
       const r1 = await runBoard(sqlHomeB, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
       const sqlThreadA = JSON.parse(readFileSync(join(sqlHomeA, "dev", "handoffs", "My.App", "board", "sql-dev.json"), "utf8")).thread;
+
+      // Real SQLite handoff upload & download across homes.
+      const sqlHandoffA = join(sqlHomeA, "dev", "handoffs", "My.App", "sql-dev.md");
+      mkdirSync(dirname(sqlHandoffA), { recursive: true });
+      writeFileSync(sqlHandoffA, "# SQLite Handoff\nreal backend-local attachment\n", "utf8");
+      const pushSql = await runBoard(sqlHomeA, ["push-handoff", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      const fetchSql = await runBoard(sqlHomeB, ["fetch-handoff", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
+      const sqlHandoffB = readFileSync(join(sqlHomeB, "dev", "handoffs", "My.App", "sql-dev.md"), "utf8");
+
       await runBoard(sqlHomeB, ["checkout", "done", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
       await runBoard(sqlHomeB, ["checkin", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
       const sqlThreadB = JSON.parse(readFileSync(join(sqlHomeB, "dev", "handoffs", "My.App", "board", "sql-dev.json"), "utf8")).thread;
@@ -642,8 +708,12 @@ process.stdout.write("HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n
       const readBlocked = JSON.parse(
         await runBoard(sqlHomeB, ["read", "--channel", "my-app/status", "--label", "state=blocked", "--json"], { BOARD_URL: localUrl }),
       );
-      check("real @vercel/board/backend-local SQLite server passes cross-Mac resume, reopen, and filtered read", () => {
+      check("real @vercel/board/backend-local SQLite server passes handoff, cross-Mac resume, reopen, and filtered read", () => {
+        assert.ok(existsSync(join(sqlDataDir, "local.db")), "expected real SQLite local.db file on disk");
         assert.match(r1, /resumed/);
+        assert.match(pushSql, /handoff posted/);
+        assert.match(fetchSql, /fetched the handoff/);
+        assert.equal(sqlHandoffB, "# SQLite Handoff\nreal backend-local attachment\n");
         assert.notEqual(sqlThreadA, sqlThreadB);
         assert.equal(readBlocked.threads.length, 1);
         assert.equal(readBlocked.threads[0].message.id, sqlThreadB);

@@ -87,9 +87,16 @@ export function parseVercelBoardUrl(rawUrl) {
   }
   const m = /^\/v1\/messageboard\/boards\/([^/]+)\/?$/.exec(parsed.pathname);
   if (parsed.origin !== "https://api.vercel.com" || !m) return null;
+  let boardId;
+  try {
+    boardId = decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+  if (!boardId) return null;
   const team = parsed.searchParams.get("teamId") || parsed.searchParams.get("slug") || null;
   return {
-    boardId: decodeURIComponent(m[1]),
+    boardId,
     team,
   };
 }
@@ -138,8 +145,8 @@ function isAtOrBeforeTs(a, b) {
   if (!a || !b) return false;
   const am = tsMs(a);
   const bm = tsMs(b);
-  if (Number.isFinite(am) && Number.isFinite(bm)) return am <= bm;
-  return String(a) <= String(b);
+  if (!Number.isFinite(am) || !Number.isFinite(bm)) return false;
+  return am <= bm;
 }
 
 function projectNameFromCwd(cwd) {
@@ -229,7 +236,9 @@ function readDirectVercelToken() {
     process.env.VERCEL_AUTH_TOKEN?.trim() ||
     process.env.VERCEL_OIDC_TOKEN?.trim();
   if (envToken) {
-    return { token: envToken, explicit: Boolean(process.env.BOARD_TOKEN?.trim()) };
+    // Any explicitly configured env token pins the caller's identity; never silently
+    // switch principals by falling back to local `vercel api` credentials on 401.
+    return { token: envToken, explicit: true };
   }
   const home = homedir();
   const candidates = [
@@ -253,7 +262,8 @@ function readDirectVercelToken() {
 
 export function parseRawHttpResponse(raw) {
   const text = String(raw || "");
-  if (!/^HTTP\/\S+\s+\d{3}/i.test(text)) return null;
+  // Real `vercel api -i` writes `HTTP 200 OK\n`; standard HTTP/proxies write `HTTP/1.1 200 OK` or `HTTP/2 200`.
+  if (!/^HTTP(?:\/\S+)?\s+\d{3}(?:\s|$)/i.test(text)) return null;
   const crlf = text.indexOf("\r\n\r\n");
   const lf = text.indexOf("\n\n");
   let sepIdx = -1;
@@ -268,7 +278,7 @@ export function parseRawHttpResponse(raw) {
   const headText = sepIdx === -1 ? text : text.slice(0, sepIdx);
   const bodyText = sepIdx === -1 ? "" : text.slice(sepIdx + sepLen);
   const lines = headText.split(/\r?\n/);
-  const statusMatch = /^HTTP\/\S+\s+(\d{3})(?:\s+(.*))?$/i.exec(lines[0] || "");
+  const statusMatch = /^HTTP(?:\/\S+)?\s+(\d{3})(?:\s+(.*))?$/i.exec(lines[0] || "");
   if (!statusMatch) return null;
   const status = Number.parseInt(statusMatch[1], 10);
   const headers = new Headers();
@@ -287,6 +297,12 @@ function vercelCliFetch(parsedUrl, init = {}) {
   const method = String(init.method || "GET").toUpperCase();
   const endpoint = `${parsedUrl.pathname}${parsedUrl.search}`;
   const args = ["api", endpoint, "-X", method, "-i", "--raw", "--non-interactive"];
+  // Pass --scope explicitly when the URL carries a teamId/slug so older Vercel CLI versions
+  // (e.g. 50.x) do not overwrite the query's teamId with config.currentTeam.
+  const scope = parsedUrl.searchParams.get("teamId") || parsedUrl.searchParams.get("slug");
+  if (scope) {
+    args.push("--scope", scope);
+  }
   const hdrs = new Headers(init.headers || {});
   for (const [k, v] of hdrs.entries()) {
     const lower = k.toLowerCase();
@@ -483,29 +499,73 @@ function rootMatchesLabels(t, wantedLabels) {
   return true;
 }
 
+async function scanChannelUnfiltered(b, channel, predicate, { maxPages = 5, maxMatches = Infinity } = {}) {
+  const matched = [];
+  const seen = new Set();
+  let before;
+  for (let page = 0; page < maxPages; page++) {
+    const res = await b.threads({
+      channel,
+      limit: 100,
+      ...(before ? { before } : {}),
+    });
+    const list = Array.isArray(res?.threads) ? res.threads : [];
+    for (const t of list) {
+      const id = t?.message?.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (predicate(t)) {
+        matched.push(t);
+        if (matched.length >= maxMatches) return matched;
+      }
+    }
+    if (!res?.older || list.length === 0) break;
+    before = res.older;
+  }
+  return matched;
+}
+
 async function findOpenSeatThreads(b, channel, seat) {
   try {
-    // Query open states first so hundreds of closed (`state=off`) threads never crowd out live ones.
-    const openRes = await b.threads({
-      channel,
-      label: { seat, state: OPEN_STATES },
-      limit: 100,
-    });
+    // Query BOTH standard open states AND all threads for this seat so neither
+    // >100 closed threads NOR stateless legacy duplicates can hide an open thread.
+    const [openRes, allRes] = await Promise.all([
+      b.threads({ channel, label: { seat, state: OPEN_STATES }, limit: 100 }),
+      b.threads({ channel, label: { seat }, limit: 100 }),
+    ]);
     const openRaw = Array.isArray(openRes?.threads) ? openRes.threads : [];
-    const open = openRaw.filter((t) => isOpenSeatThread(t, seat));
-    if (open.length > 0) {
-      return { ok: true, threads: open.reverse() };
+    const allRaw = Array.isArray(allRes?.threads) ? allRes.threads : [];
+
+    const byId = new Map();
+    for (const t of [...openRaw, ...allRaw]) {
+      const id = t?.message?.id;
+      if (id && isOpenSeatThread(t, seat) && !byId.has(id)) {
+        byId.set(id, t);
+      }
     }
 
-    // Fallback for legacy open threads that carry `seat=<seat>` without a standard open `state`.
-    const allRes = await b.threads({
-      channel,
-      label: { seat },
-      limit: 100,
+    // If either filtered query saturated (e.g. >=100 closed/legacy matches with older pages),
+    // paginate unfiltered channel threads with `before` (which hosted Board accepts without labels).
+    const openSaturated = Boolean(openRes?.older) || openRaw.length >= 100;
+    const allSaturated = Boolean(allRes?.older) || allRaw.length >= 100;
+    if (openSaturated || allSaturated) {
+      const scanned = await scanChannelUnfiltered(b, channel, (t) => isOpenSeatThread(t, seat), {
+        maxPages: 5,
+      });
+      for (const t of scanned) {
+        const id = t?.message?.id;
+        if (id && !byId.has(id)) byId.set(id, t);
+      }
+    }
+
+    // Newest-first ordering: keep the newest live thread as primary and supersede older duplicates.
+    const threads = [...byId.values()].sort((a, bThread) => {
+      const ta = a?.message?.createdAt || "";
+      const tb = bThread?.message?.createdAt || "";
+      if (ta === tb) return String(bThread.message.id).localeCompare(String(a.message.id));
+      return isNewerTs(ta, tb) ? -1 : 1;
     });
-    const allRaw = Array.isArray(allRes?.threads) ? allRes.threads : [];
-    const fallback = allRaw.filter((t) => isOpenSeatThread(t, seat));
-    return { ok: true, threads: fallback.reverse() };
+    return { ok: true, threads };
   } catch (error) {
     return { ok: false, threads: [], error };
   }
@@ -530,23 +590,31 @@ async function findLatestHandoffForThreads(b, openThreads, seat) {
       }
     }
 
-    // O(1) fast path is provably fresh only when no reply landed after `handoff_at`.
-    // If a legacy client posted a newer reply with `<seat>.md`, `t.last.createdAt > handoff_at`
-    // triggers a targeted thread scan so we never serve a stale handoff.
+    // O(1) fast path is provably fresh ONLY when:
+    //  1) root carries both `handoff_att` and a valid parseable `handoff_at`, AND
+    //  2) either `t.replies` is explicitly numeric `0`, OR `t.last.createdAt` is a valid
+    //     parseable timestamp at or before `handoff_at`.
+    // Missing `t.replies`, positive `t.replies` with missing `t.last`, or unparseable timestamps
+    // always fall back to scanning the thread so a newer legacy upload is never missed.
+    const hasExactZeroReplies = typeof t?.replies === "number" && t.replies === 0;
     const latestReplyAt = t?.last?.createdAt || "";
     const provablyFresh =
-      Boolean(attId && handoffAt) &&
-      ((t?.replies || 0) === 0 || !latestReplyAt || isAtOrBeforeTs(latestReplyAt, handoffAt));
+      Boolean(attId && handoffAt && Number.isFinite(tsMs(handoffAt))) &&
+      (hasExactZeroReplies || Boolean(latestReplyAt && isAtOrBeforeTs(latestReplyAt, handoffAt)));
 
     if (!provablyFresh) {
       needsScan.push(root.id);
     }
   }
 
+  let incomplete = false;
   if (needsScan.length > 0) {
     const fetched = await Promise.allSettled(needsScan.map((id) => b.thread(id)));
     for (const r of fetched) {
-      if (r.status !== "fulfilled" || !r.value) continue;
+      if (r.status !== "fulfilled" || !r.value) {
+        incomplete = true;
+        continue;
+      }
       const msgs = [
         r.value.message,
         ...(Array.isArray(r.value.replies) ? r.value.replies : []),
@@ -564,7 +632,7 @@ async function findLatestHandoffForThreads(b, openThreads, seat) {
     }
   }
 
-  return best;
+  return { best, incomplete };
 }
 
 function formatThreadSummary(t) {
@@ -678,16 +746,36 @@ async function cmdCheckin(ctx) {
     if (prevLabels.state !== "working") labelSet.state = "working";
     if (prevLabels.machine !== machine) labelSet.machine = machine;
 
-    // Preserve any newer handoff from duplicate open threads before superseding them.
+    // Preserve any newer handoff from duplicate open threads BEFORE superseding them.
     const dups = openThreads.slice(1);
+    let canCloseDups = true;
     if (dups.length > 0) {
-      const [primaryHandoff, dupHandoff] = await Promise.all([
+      const [primaryScan, dupScan] = await Promise.all([
         findLatestHandoffForThreads(b, [primaryThread], seat),
         findLatestHandoffForThreads(b, dups, seat),
       ]);
+      if (dupScan.incomplete) {
+        canCloseDups = false;
+        console.log("board: could not inspect all duplicate threads for handoffs; leaving duplicates open");
+      }
+      const primaryHandoff = primaryScan.best;
+      const dupHandoff = dupScan.best;
       if (dupHandoff && (!primaryHandoff || isNewerTs(dupHandoff.when, primaryHandoff.when))) {
         labelSet.handoff_att = dupHandoff.attId;
         labelSet.handoff_at = dupHandoff.when || new Date().toISOString();
+      }
+    }
+
+    // Write primary labels FIRST and verify success before closing any duplicate thread
+    // so a carried-forward handoff pointer is never lost if primary labeling fails.
+    let labelOk = true;
+    if (Object.keys(labelSet).length > 0) {
+      try {
+        await client.label(threadId, { set: labelSet });
+      } catch (err) {
+        labelOk = false;
+        canCloseDups = false;
+        console.log(`board: resumed with warning: ${errMsg(err)}`);
       }
     }
 
@@ -695,24 +783,20 @@ async function cmdCheckin(ctx) {
       client.reply(threadId, { text: `[${seat}] checked in on ${machine}` }),
       client.edit(threadId, text),
     ];
-    let labelIdx = -1;
-    if (Object.keys(labelSet).length > 0) {
-      labelIdx = ops.length;
-      ops.push(client.label(threadId, { set: labelSet }));
-    }
-    // Close any extra stale open duplicates so each seat has only one open thread.
-    for (const dup of dups) {
-      ops.push(
-        client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
-        client.edit(dup.message.id, cardText(seat, "off", "superseded by new check-in", me)),
-      );
+    // Close extra stale open duplicates only after primary handoff carry-forward succeeded.
+    if (canCloseDups) {
+      for (const dup of dups) {
+        ops.push(
+          client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
+          client.edit(dup.message.id, cardText(seat, "off", "superseded by new check-in", me)),
+        );
+      }
     }
     const results = await Promise.allSettled(ops);
     const failed = results.find((r) => r.status === "rejected");
     if (failed) {
       console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
     }
-    const labelOk = labelIdx === -1 || results[labelIdx].status === "fulfilled";
     const recordedState = labelOk ? "working" : prevLabels.state || "working";
     writeThreadFile(tf, {
       channel,
@@ -839,8 +923,10 @@ async function cmdStatus(ctx) {
       prevState = null;
       info.machine = machine;
     }
-  } else if (!threadId) {
-    console.log(`board: status skipped (could not check open threads: ${errMsg(lookup.error)})`);
+  } else {
+    // Never mutate an unvalidated local cache when live lookup fails (the cached thread
+    // may already be closed on another Mac).
+    console.log(`board: status skipped (could not verify open threads: ${errMsg(lookup.error)})`);
     return;
   }
 
@@ -1029,8 +1115,8 @@ async function cmdCheckout(ctx) {
     } else {
       threadId = null;
     }
-  } else if (!threadId) {
-    console.log(`board: check-out skipped (could not check open threads: ${errMsg(lookup.error)})`);
+  } else {
+    console.log(`board: check-out skipped (could not verify open threads: ${errMsg(lookup.error)})`);
     return;
   }
 
@@ -1040,19 +1126,29 @@ async function cmdCheckout(ctx) {
       client.edit(threadId, card),
       client.label(threadId, { set: { state: "off", closed: "true" } }),
     ];
+    const dupLabelIndices = [];
     for (const dup of extraOpen) {
+      dupLabelIndices.push(ops.length);
       ops.push(
         client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
         client.edit(dup.message.id, card),
       );
     }
-    const [replyRes, editRes, labelRes] = await Promise.allSettled(ops);
+    const results = await Promise.allSettled(ops);
+    const [replyRes, editRes, labelRes] = results;
     if (editRes.status === "rejected") {
       console.log(`board: could not update the card: ${errMsg(editRes.reason)}`);
     }
-    if (labelRes.status === "rejected") {
+    const failedDupLabels = dupLabelIndices
+      .map((idx) => results[idx])
+      .filter((r) => r.status === "rejected");
+    if (labelRes.status === "rejected" || failedDupLabels.length > 0) {
+      const reason =
+        labelRes.status === "rejected"
+          ? errMsg(labelRes.reason)
+          : errMsg(failedDupLabels[0].reason);
       console.log(
-        `board: check-out incomplete: could not close the thread labels (${errMsg(labelRes.reason)}); keeping local state`,
+        `board: check-out incomplete: could not close all open thread labels (${reason}); keeping local state`,
       );
       return;
     }
@@ -1099,9 +1195,13 @@ async function cmdFetchHandoff(ctx) {
     return;
   }
 
-  const best = await findLatestHandoffForThreads(b, lookup.threads, seat);
+  const { best, incomplete } = await findLatestHandoffForThreads(b, lookup.threads, seat);
   if (!best) {
-    console.log(`board: no open handoff for ${seat} on ${channel}`);
+    if (incomplete) {
+      console.log(`board: could not inspect all open threads for ${seat} on ${channel}`);
+    } else {
+      console.log(`board: no open handoff for ${seat} on ${channel}`);
+    }
     return;
   }
 
@@ -1156,17 +1256,42 @@ async function cmdRead(ctx) {
   const b = await openBoard();
   if (!b) return;
   try {
+    const fetchLimit = labelPairs.length ? Math.min(100, Math.max(opts.limit * 4, 40)) : opts.limit;
     const res = await b.threads({
       channel,
       ...(labelPairs.length ? { label: opts.labels } : {}),
-      limit: opts.limit,
+      limit: fetchLimit,
     });
     const rawList = Array.isArray(res?.threads) ? res.threads : [];
     // Post-filter root labels so local SQLite backends (which match reply labels too)
     // behave identically to hosted Board when legacy replies carry stale state/seat labels.
-    const list = labelPairs.length
+    let list = labelPairs.length
       ? rawList.filter((t) => rootMatchesLabels(t, opts.labels))
       : rawList;
+
+    // If root-label post-filtering dropped reply-only matches and older threads exist,
+    // scan unfiltered channel pages with `before` so requested matches aren't starved.
+    if (labelPairs.length && list.length < opts.limit && res?.older) {
+      const seen = new Set(list.map((t) => t?.message?.id).filter(Boolean));
+      const scanned = await scanChannelUnfiltered(
+        b,
+        channel,
+        (t) => rootMatchesLabels(t, opts.labels),
+        { maxPages: 5, maxMatches: opts.limit },
+      );
+      for (const t of scanned) {
+        const id = t?.message?.id;
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          list.push(t);
+          if (list.length >= opts.limit) break;
+        }
+      }
+    }
+
+    if (list.length > opts.limit) {
+      list = list.slice(0, opts.limit);
+    }
 
     if (opts.json) {
       console.log(JSON.stringify({ ...res, threads: list }, null, 2));

@@ -78,6 +78,12 @@ gg "deny  cd worktree || reset"      deny  "$R" "cd $W || git reset --hard"
 gg "deny  cd worktree ; reset"       deny  "$R" "cd $W; git reset --hard"
 gg "deny  cd worktree newline reset" deny  "$R" $'cd /tmp/gone\ngit reset --hard'
 gg "deny  cd main && false || reset" deny  "$W" "cd $R && false || git reset --hard"
+gg "deny  cd worktree & reset"       deny  "$R" "cd $W & git reset --hard"
+gg "deny  true || cd worktree && rst" deny "$R" "true || cd $W && git reset --hard"
+gg "deny  subshell cd then reset"    deny  "$R" "(cd $W) && git reset --hard"
+gg "deny  cmd subst inside cd"       deny  "$R" 'cd "$(git reset --hard)"'
+gg "deny  if-branch cd then reset"   deny  "$R" "if false; then cd $W; fi && git reset --hard"
+gg "deny  dynamic -C var reset"      deny  "$R" 'git -C "$WORKTREE" reset --hard'
 gg "allow heredoc with git reset"    allow "$R" $'cat <<\'EOF\'\ngit reset --hard\nEOF'
 
 # ---------------------------------------------------------------------------
@@ -97,6 +103,8 @@ section "deletion is complete (orchestrate.md, session-protocol.sh)"
 #     what an update removes. Prose about a deletion is not a dangling reference.
 #
 # setup-prompt.md is generated and covered by the generation check above.
+# Root-level scripts are checked too: an earlier revision left a dangling
+# /orchestrate in sync-repo.sh's skip message precisely because they were out of scope.
 hit=0
 while IFS= read -r -d '' f; do
   # settings/merge-hook.mjs keeps the marker string to strip the settings entry;
@@ -109,10 +117,7 @@ while IFS= read -r -d '' f; do
     bad "deletion incomplete — $f still mentions orchestrate/session-protocol"
     hit=1
   fi
-done < <(find "$DIR/commands" "$DIR/hooks" "$DIR/settings" -type f -print0 2>/dev/null
-          # Root-level scripts too: an earlier revision left a dangling /orchestrate
-          # in sync-repo.sh's skip message precisely because they were out of scope.
-          for s in "$DIR"/*.sh "$DIR"/*.mjs; do [ -f "$s" ] && printf '%s\0' "$s"; done)
+done < <(find "$DIR/commands" "$DIR/hooks" "$DIR/settings" -type f -print0 2>/dev/null; for s in "$DIR"/*.sh "$DIR"/*.mjs; do [ -f "$s" ] && printf '%s\0' "$s"; done)
 [ "$hit" -eq 0 ] && ok "no surviving orchestrate/session-protocol references"
 
 # Deleting a file from hooks/ or commands/ without adding it to the manifest means
