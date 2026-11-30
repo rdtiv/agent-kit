@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import WINDOW, find_transcripts, read_transcript  # noqa: E402
+from fleet import WINDOW, find_transcripts, read_transcript, window_for  # noqa: E402
 
 HOME = Path.home() / ".claude"
 HANDOFFS = Path.home() / "dev" / "handoffs"
@@ -184,7 +184,7 @@ def main() -> None:
         "model": t["model"],
         "effort": t["effort"],
         "context_tokens": t["context"],
-        "context_percent": round(100 * t["context"] / WINDOW, 1),
+        "context_percent": round(100 * t["context"] / window_for(t["model"]), 1),
         "turns": t["turns"],
         "compactions": t["compactions"],
         "now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),

@@ -13,9 +13,11 @@
 
 **What it installs:** helper agents that pin their own model and effort, the
 coordination rule and working preferences, a `PreToolUse` hook that refuses
-working-tree-destroying git outside a worktree or scratch path, and an
-after-compaction hook. The seat roles, charters, packs and scripts need the
-repository: run `./install.sh` from a clone to get them.
+working-tree-destroying git outside a worktree or scratch path, an
+after-compaction `SessionStart` hook, and a `Stop` hook that reminds active seats
+to post progress to Board at most once an hour. The seat roles, charters, packs
+and scripts (including the `@vercel/board` SDK runtime) need the repository: run
+`./install.sh` from a clone to get them.
 
 
 ---
@@ -27,8 +29,8 @@ repository: run `./install.sh` from a clone to get them.
 2. Write each file in **Part 1** below verbatim to its stated path. If a file
    already exists, overwrite it (these are the canonical versions).
 3. **Merge** — do not overwrite — the settings fragment in **Part 2** into
-   `~/.claude/settings.json`: read the existing file, add the `PreToolUse`
-   and `SessionStart` entries to its `hooks` object (create `hooks` if absent, append
+   `~/.claude/settings.json`: read the existing file, add the `PreToolUse`,
+   `SessionStart`, and `Stop` entries to its `hooks` object (create `hooks` if absent, append
    to existing arrays rather than replacing them), and re-validate that
    the result parses as JSON.
 4. **Write** the section in **Part 3** to
@@ -51,7 +53,7 @@ repository: run `./install.sh` from a clone to get them.
 **Repo-level install (optional, per repository):** for repos that also run
 cloud sessions (where `~/.claude` doesn't exist), copy the helper agent
 files + the hooks into the repo's `.claude/agents/` and `.claude/hooks/`, add
-the same `PreToolUse` and `SessionStart` blocks to the repo's `.claude/settings.json`, whitelist
+the same `PreToolUse`, `SessionStart`, and `Stop` blocks to the repo's `.claude/settings.json`, whitelist
 `.claude/agents/` and `.claude/hooks/` in `.gitignore` if `.claude/*` is
 ignored, and land it as a PR. Repo-specific conventions (lint commands, house
 review doctrine, port rules) may be folded into the repo-level copies of the

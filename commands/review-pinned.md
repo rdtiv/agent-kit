@@ -49,9 +49,11 @@ is clean — a finding it would have caught is a wasted remote run, and the two
 reviewers working the same diff concurrently produces duplicate and conflicting
 fixes on the same branch.
 
-`/code-review` still reaches the vendor's own reviewer and is deliberately left
-alone. Use it when you want a second, differently-built opinion — not as a
-substitute for this one.
+`/code-review` is the project's primary PR gate (run by the `review` seat, or by `cos`
+via `claude -p` in a small build) and is deliberately left untouched. Use `/review-pinned`
+for local pre-push passes on the pinned house fleet, in unattended agent runs where
+`/code-review` cannot be invoked directly, or beside `/code-review` when validating a
+second opinion.
 
 **One thing only this command can do.** The built-in `/code-review` is registered
 `disableModelInvocation: true`, so it is user-invocable *only* — an agent that

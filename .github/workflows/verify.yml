@@ -1,0 +1,38 @@
+name: Verify agent-kit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: scripts/board-runtime/package-lock.json
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install into scratch HOME and run verify.sh + board SDK suite
+        run: |
+          SCRATCH_HOME="$(mktemp -d)"
+          trap 'rm -rf "$SCRATCH_HOME"' EXIT
+          HOME="$SCRATCH_HOME" bash ./install.sh

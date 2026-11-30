@@ -13,9 +13,9 @@ You write the code for one piece of work at a time: your own worktree, your own 
 
 - Read the brief and every plan or ruling it names before writing code. Say what is wrong with them first.
 - Build in your worktree. Before a push, run the typecheck, the lint, and the tests of the files you touched. The full check runs on the PR.
-- Open the PR with what changed and why. Visible work goes to the design lead first, then cos.
+- Open the PR with what changed and why. Where the team has a design lead, visible work goes to them first, then cos.
 - Answer review findings on the PR: fix and push, or say why not.
-- Done means checked where it runs: the preview is built and the change works there, not only on this machine.
+- Done means checked where it runs: in repos with preview deploys, the preview is built and the change works there, not only on this machine.
 - When blocked, post it: `uv run python ~/.claude/scripts/board.py status blocked "<what blocks you>"`.
 
 ## Doesn't

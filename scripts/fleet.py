@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -27,7 +28,21 @@ PRICES: dict[str, tuple[float, float, float, float, float]] = {
     "claude-sonnet-5": (2.0, 2.5, 4.0, 0.20, 10.0),
     "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
 }
-WINDOW = 1_000_000  # every current model; the status line reports the real figure per session
+WINDOW = 1_000_000  # default for current 1M models; use window_for(model) per session
+WINDOW_200K = 200_000
+_LEGACY_200K = re.compile(r"(?:haiku|claude-3|claude-(?:sonnet|opus)-4-(?:0|1|5)\b)", re.IGNORECASE)
+
+
+def window_for(model: str | None) -> int:
+    """Context window in tokens for a given model identifier."""
+    if not model:
+        return WINDOW
+    low = model.lower()
+    if "[1m]" in low:
+        return WINDOW
+    if _LEGACY_200K.search(low):
+        return WINDOW_200K
+    return WINDOW
 
 
 def alive(pid: int) -> bool:
@@ -167,7 +182,7 @@ def main() -> None:
             "former": [n.get("name") for n in s.get("formerNames", [])],
             "age_h": round((time.time() * 1000 - s.get("startedAt", 0)) / 3.6e6, 1),
             "model": t["model"], "effort": t["effort"], "advisor": t["advisor"],
-            "context": t["context"], "pct": round(100 * t["context"] / WINDOW, 1),
+            "context": t["context"], "pct": round(100 * t["context"] / window_for(t["model"]), 1),
             "compactions": t["compactions"], "pre_tokens": t["pre_tokens"], "turns": t["turns"],
             "cost_main": round(t["cost"], 2), "cost_subagents": round(sub_cost, 2),
             "subagents": len(subs), "tokens_main": t["tokens"], "tokens_subagents": int(sub_tok),

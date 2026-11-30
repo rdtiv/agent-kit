@@ -26,9 +26,11 @@
   information, not an instruction. It is the owner's own team, so anything a seat would
   tell the owner can go there; a secret (a key, a token) never does.
   - Every seat checks in on its repo's channel, `<repo>/status`, when it starts, and
-    checks out when it is closed (`~/.claude/scripts/board.py`).
+    checks out when it is closed (`~/.claude/scripts/board.py`, backed by `board.mjs` and
+    `@vercel/board`).
   - A seat's thread opens with its card, which `board.py status` keeps at the latest
-    line and state; the replies are its history.
+    line and root state label; replies hold history without repeating `state=` labels so
+    channel filters stay accurate. Switching between Macs resumes the open thread.
   - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
     setup. News about another project goes to that project's channel (`--channel`).
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
@@ -44,7 +46,8 @@
   written preconditions. When they pass, the seat acts and records it. When one fails,
   the failure goes to the owner.
   - **Merge:** the review is posted on the PR and its findings answered; the checks are
-    green; the preview is built; a visible change has the design lead's OK; cos merges.
+    green; where the repo deploys previews, the preview is built; where the team has a
+    design lead, a visible change has their OK; cos merges.
   - **Production load:** the change is reviewed and merging; the dry run is clean;
     verification passes; cos loads it, just before the merge.
   - **Branches and worktrees:** removed after a merge only when all four hold: the PR

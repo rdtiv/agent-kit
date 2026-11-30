@@ -87,7 +87,10 @@ def main() -> None:
                 workers["all"].append(tokens)
                 workers[agent_type(path)].append(tokens)
             else:
-                rel = Path(cwd).relative_to(root).parts if cwd.startswith(str(root)) else ()
+                try:
+                    rel = Path(cwd).relative_to(root).parts if cwd else ()
+                except ValueError:
+                    rel = ()
                 where = f"{rel[0]}/" if rel and rel[0] != ".claude" else "root"
                 seats["all"].append(tokens)
                 seats[where].append(tokens)

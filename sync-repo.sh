@@ -265,6 +265,23 @@ if [ -d "$CI_DIR/scripts" ]; then
       chmod +x "$dest"
     fi
   done
+  if [ -d "$CI_DIR/scripts/board-runtime" ]; then
+    for f in package.json package-lock.json; do
+      src="$CI_DIR/scripts/board-runtime/$f"
+      [ -f "$src" ] || continue
+      dest="$TARGET_SCRIPTS/board-runtime/$f"
+      if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+        echo "  board-runtime/$f: already up to date"
+        continue
+      fi
+      [ -f "$dest" ] && echo "  board-runtime/$f: updated (was stale)" || echo "  board-runtime/$f: created"
+      WRITTEN+=("scripts/board-runtime/$f")
+      if [ "$DRY_RUN" -eq 0 ]; then
+        mkdir -p "$TARGET_SCRIPTS/board-runtime"
+        cp "$src" "$dest"
+      fi
+    done
+  fi
   retire_from "scripts"
 else
   echo "  (none in agent-kit)"
