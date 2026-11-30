@@ -138,6 +138,8 @@ function isNewerTs(a, b) {
   const am = tsMs(a);
   const bm = tsMs(b);
   if (Number.isFinite(am) && Number.isFinite(bm)) return am > bm;
+  if (Number.isFinite(am) && !Number.isFinite(bm)) return true;
+  if (!Number.isFinite(am) && Number.isFinite(bm)) return false;
   return String(a) > String(b);
 }
 
@@ -499,10 +501,12 @@ function rootMatchesLabels(t, wantedLabels) {
   return true;
 }
 
-async function scanChannelUnfiltered(b, channel, predicate, { maxPages = 5, maxMatches = Infinity } = {}) {
+async function scanChannelUnfiltered(b, channel, predicate, { maxPages = 20, maxMatches = Infinity } = {}) {
   const matched = [];
   const seen = new Set();
+  const seenCursors = new Set();
   let before;
+  let truncated = false;
   for (let page = 0; page < maxPages; page++) {
     const res = await b.threads({
       channel,
@@ -510,19 +514,33 @@ async function scanChannelUnfiltered(b, channel, predicate, { maxPages = 5, maxM
       ...(before ? { before } : {}),
     });
     const list = Array.isArray(res?.threads) ? res.threads : [];
-    for (const t of list) {
+    // Walk newest-to-oldest within each page so `maxMatches` keeps the newest matching roots.
+    for (let i = list.length - 1; i >= 0; i--) {
+      const t = list[i];
       const id = t?.message?.id;
       if (!id || seen.has(id)) continue;
       seen.add(id);
       if (predicate(t)) {
         matched.push(t);
-        if (matched.length >= maxMatches) return matched;
+        if (matched.length >= maxMatches) {
+          return { matched: matched.reverse(), truncated: false };
+        }
       }
     }
-    if (!res?.older || list.length === 0) break;
+    if (!res?.older || list.length === 0) {
+      return { matched: matched.reverse(), truncated: false };
+    }
+    if (seenCursors.has(res.older)) {
+      truncated = true;
+      break;
+    }
+    seenCursors.add(res.older);
     before = res.older;
+    if (page === maxPages - 1) {
+      truncated = true;
+    }
   }
-  return matched;
+  return { matched: matched.reverse(), truncated };
 }
 
 async function findOpenSeatThreads(b, channel, seat) {
@@ -549,12 +567,22 @@ async function findOpenSeatThreads(b, channel, seat) {
     const openSaturated = Boolean(openRes?.older) || openRaw.length >= 100;
     const allSaturated = Boolean(allRes?.older) || allRaw.length >= 100;
     if (openSaturated || allSaturated) {
-      const scanned = await scanChannelUnfiltered(b, channel, (t) => isOpenSeatThread(t, seat), {
-        maxPages: 5,
-      });
+      const { matched: scanned, truncated } = await scanChannelUnfiltered(
+        b,
+        channel,
+        (t) => isOpenSeatThread(t, seat),
+        { maxPages: 20 },
+      );
       for (const t of scanned) {
         const id = t?.message?.id;
         if (id && !byId.has(id)) byId.set(id, t);
+      }
+      if (truncated && byId.size === 0) {
+        return {
+          ok: false,
+          threads: [],
+          error: new Error("open-thread scan hit pagination cap before reaching channel start"),
+        };
       }
     }
 
@@ -754,15 +782,16 @@ async function cmdCheckin(ctx) {
         findLatestHandoffForThreads(b, [primaryThread], seat),
         findLatestHandoffForThreads(b, dups, seat),
       ]);
-      if (dupScan.incomplete) {
+      if (primaryScan.incomplete || dupScan.incomplete) {
         canCloseDups = false;
-        console.log("board: could not inspect all duplicate threads for handoffs; leaving duplicates open");
-      }
-      const primaryHandoff = primaryScan.best;
-      const dupHandoff = dupScan.best;
-      if (dupHandoff && (!primaryHandoff || isNewerTs(dupHandoff.when, primaryHandoff.when))) {
-        labelSet.handoff_att = dupHandoff.attId;
-        labelSet.handoff_at = dupHandoff.when || new Date().toISOString();
+        console.log("board: could not inspect all open threads for handoffs; leaving duplicates open");
+      } else {
+        const primaryHandoff = primaryScan.best;
+        const dupHandoff = dupScan.best;
+        if (dupHandoff && (!primaryHandoff || isNewerTs(dupHandoff.when, primaryHandoff.when))) {
+          labelSet.handoff_att = dupHandoff.attId;
+          labelSet.handoff_at = dupHandoff.when || new Date().toISOString();
+        }
       }
     }
 
@@ -1196,12 +1225,12 @@ async function cmdFetchHandoff(ctx) {
   }
 
   const { best, incomplete } = await findLatestHandoffForThreads(b, lookup.threads, seat);
+  if (incomplete) {
+    console.log(`board: could not inspect all open threads for ${seat} on ${channel}; keeping local handoff`);
+    return;
+  }
   if (!best) {
-    if (incomplete) {
-      console.log(`board: could not inspect all open threads for ${seat} on ${channel}`);
-    } else {
-      console.log(`board: no open handoff for ${seat} on ${channel}`);
-    }
+    console.log(`board: no open handoff for ${seat} on ${channel}`);
     return;
   }
 
@@ -1269,28 +1298,32 @@ async function cmdRead(ctx) {
       ? rawList.filter((t) => rootMatchesLabels(t, opts.labels))
       : rawList;
 
-    // If root-label post-filtering dropped reply-only matches and older threads exist,
-    // scan unfiltered channel pages with `before` so requested matches aren't starved.
-    if (labelPairs.length && list.length < opts.limit && res?.older) {
-      const seen = new Set(list.map((t) => t?.message?.id).filter(Boolean));
-      const scanned = await scanChannelUnfiltered(
+    // If root-label post-filtering dropped reply-only matches and older threads exist
+    // (or the filtered page saturated at fetchLimit), scan unfiltered channel pages with `before`
+    // so requested newest matches aren't starved.
+    if (labelPairs.length && list.length < opts.limit && (res?.older || rawList.length >= fetchLimit)) {
+      const { matched: scanned } = await scanChannelUnfiltered(
         b,
         channel,
         (t) => rootMatchesLabels(t, opts.labels),
-        { maxPages: 5, maxMatches: opts.limit },
+        { maxPages: 20, maxMatches: opts.limit },
       );
-      for (const t of scanned) {
+      const byId = new Map();
+      for (const t of [...scanned, ...list]) {
         const id = t?.message?.id;
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          list.push(t);
-          if (list.length >= opts.limit) break;
-        }
+        if (id && !byId.has(id)) byId.set(id, t);
       }
+      list = [...byId.values()].sort((a, bThread) => {
+        const ta = a?.message?.createdAt || "";
+        const tb = bThread?.message?.createdAt || "";
+        if (ta === tb) return String(a.message.id).localeCompare(String(bThread.message.id));
+        return isNewerTs(ta, tb) ? 1 : -1;
+      });
     }
 
+    // Board returns threads oldest-first (newest last); keep the newest `opts.limit` matches.
     if (list.length > opts.limit) {
-      list = list.slice(0, opts.limit);
+      list = list.slice(-opts.limit);
     }
 
     if (opts.json) {

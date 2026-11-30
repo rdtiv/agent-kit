@@ -18,9 +18,31 @@
  * `cd`, subshells, conditional branches, or dynamic path expressions).
  */
 
-import { resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const SAFE_PATH = /(\.claude\/worktrees\/|^\/tmp\/|^\/private\/tmp\/|\/scratchpad(\/|$))/;
+
+function canonicalizePath(rawPath) {
+  if (!rawPath) return "";
+  const abs = resolve(rawPath);
+  // Walk up to the nearest existing ancestor so symlinks (e.g. `/tmp/link -> /repo`)
+  // and `..` segments (`/tmp/../repo`) are fully resolved before SAFE_PATH checking.
+  const tail = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(cur.slice(parent.length).replace(/^\/+/, ""));
+    cur = parent;
+  }
+  try {
+    const real = realpathSync(cur);
+    return tail.length ? resolve(real, ...tail) : real;
+  } catch {
+    return abs;
+  }
+}
 
 const DENY_REASON =
   "git-destruction-guard: this command would destroy working-tree state outside a " +
@@ -295,14 +317,33 @@ function extractGitInvocations(words) {
     const head = words[idx];
     if (head.type !== "word") break;
 
-    // Skip wrapper commands (`env -i`, `command`, `sudo -u ...`, `xargs ...`, etc.).
+    // Skip wrapper commands (`env`, `command`, `sudo`, `xargs`, etc.), while failing closed
+    // if a wrapper changes working directory (e.g. `env -C <dir>` or `env --chdir=<dir>`).
     if (!head.hasQuotes && WRAPPER_COMMANDS.has(head.value)) {
+      const wrapper = head.value;
       idx++;
       while (idx < words.length && (isEnvAssignment(words[idx]) || words[idx].value.startsWith("-"))) {
-        // Consume option value for common two-token flags like `env -u VAR` or `sudo -u user`.
         const opt = words[idx].value;
         idx++;
-        if ((opt === "-u" || opt === "-C" || opt === "-I" || opt === "-n" || opt === "-P") && idx < words.length) {
+        if (wrapper === "env" && (opt === "-C" || opt === "--chdir")) {
+          // Directory-changing wrapper: do not inherit outer cwd; push a synthetic dynamic `-C`
+          // marker by advancing past the dir arg and letting inspectGitInvocation fail closed.
+          if (idx < words.length) idx++;
+          return words.slice(idx).length && isGitBinary(words[idx]?.value)
+            ? [[{ type: "word", value: "-C", hasQuotes: false, hasDynamic: false }, { type: "word", value: "$ENV_CHDIR", hasQuotes: false, hasDynamic: true }, ...words.slice(idx + 1)]]
+            : [];
+        }
+        if (wrapper === "env" && opt.startsWith("--chdir=")) {
+          return words.slice(idx).length && isGitBinary(words[idx]?.value)
+            ? [[{ type: "word", value: "-C", hasQuotes: false, hasDynamic: false }, { type: "word", value: "$ENV_CHDIR", hasQuotes: false, hasDynamic: true }, ...words.slice(idx + 1)]]
+            : [];
+        }
+        const takesArg =
+          (wrapper === "env" && (opt === "-u" || opt === "--unset" || opt === "-S")) ||
+          (wrapper === "sudo" && (opt === "-u" || opt === "-g" || opt === "-h" || opt === "-p")) ||
+          (wrapper === "nice" && opt === "-n") ||
+          (wrapper === "xargs" && (opt === "-I" || opt === "-L" || opt === "-n" || opt === "-P" || opt === "-d"));
+        if (takesArg && idx < words.length) {
           idx++;
         }
       }
@@ -398,20 +439,26 @@ function inspectGitInvocation(args, effectiveCwd) {
 
   if (!destructive) return { destructive: false };
 
-  // Compute target directory for this destructive git command.
-  if (explicitWorkTree !== null) {
-    if (!explicitWorkTree) return { destructive: true, safe: false };
-    const resolvedWt = effectiveCwd ? resolve(effectiveCwd, explicitWorkTree) : explicitWorkTree;
-    return { destructive: true, safe: SAFE_PATH.test(resolvedWt + "/") };
-  }
+  // Compute canonicalized target directory for this destructive git command
+  // (combining effectiveCwd, -C, and --work-tree, resolving `..` and symlinks).
   if (explicitDirDynamic) {
     return { destructive: true, safe: false };
   }
-  const target = explicitDir
-    ? (explicitDir.startsWith("/") ? explicitDir : (effectiveCwd ? resolve(effectiveCwd, explicitDir) : ""))
+  const baseDir = explicitDir
+    ? (explicitDir.startsWith("/") ? resolve(explicitDir) : (effectiveCwd ? resolve(effectiveCwd, explicitDir) : ""))
     : effectiveCwd;
 
-  return { destructive: true, safe: Boolean(target && SAFE_PATH.test(target + "/")) };
+  if (explicitWorkTree !== null) {
+    if (!explicitWorkTree) return { destructive: true, safe: false };
+    const resolvedWt = explicitWorkTree.startsWith("/")
+      ? resolve(explicitWorkTree)
+      : (baseDir ? resolve(baseDir, explicitWorkTree) : "");
+    const canonicalWt = canonicalizePath(resolvedWt);
+    return { destructive: true, safe: Boolean(canonicalWt && SAFE_PATH.test(canonicalWt + "/")) };
+  }
+
+  const canonicalTarget = canonicalizePath(baseDir);
+  return { destructive: true, safe: Boolean(canonicalTarget && SAFE_PATH.test(canonicalTarget + "/")) };
 }
 
 function parseSimpleCdTarget(words, currentCwd) {

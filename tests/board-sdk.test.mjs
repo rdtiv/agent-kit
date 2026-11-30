@@ -569,6 +569,26 @@ try {
     assert.ok(existsSync(staleCacheFile));
   });
 
+  // 16d. Labeled read with --limit 1 returns the NEWEST matching root (not the oldest).
+  const olderMatch = mock.seedMessage({
+    channel: "read-order/status",
+    text: "[r-old] working · older",
+    labels: { state: "working", seat: "r-old" },
+  });
+  const newerMatch = mock.seedMessage({
+    channel: "read-order/status",
+    text: "[r-new] working · newer",
+    labels: { state: "working", seat: "r-new" },
+  });
+  const readLatestOne = JSON.parse(
+    await runBoard(homeMini, ["read", "--channel", "read-order/status", "--label", "state=working", "--limit", "1", "--json"]),
+  );
+  check("labeled read with --limit 1 returns newest matching root rather than oldest", () => {
+    assert.equal(readLatestOne.threads.length, 1);
+    assert.equal(readLatestOne.threads[0].message.id, newerMatch.id);
+    assert.notEqual(readLatestOne.threads[0].message.id, olderMatch.id);
+  });
+
   // 17. Hosted BOARD_URL discovery URL + Keychain-only `vercel api` fallback (no auth.json).
   //     Fake `vercel` emits the REAL `vercel@50.28.0 api -i` wire format: `HTTP 200 OK\n...`.
   const fakeCliLog = join(scratch, "vercel-cli-calls.jsonl");

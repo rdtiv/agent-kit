@@ -84,6 +84,8 @@ gg "deny  subshell cd then reset"    deny  "$R" "(cd $W) && git reset --hard"
 gg "deny  cmd subst inside cd"       deny  "$R" 'cd "$(git reset --hard)"'
 gg "deny  if-branch cd then reset"   deny  "$R" "if false; then cd $W; fi && git reset --hard"
 gg "deny  dynamic -C var reset"      deny  "$R" 'git -C "$WORKTREE" reset --hard'
+gg "deny  -C /tmp/../repo traversal" deny  "$R" "git -C /tmp/../repo reset --hard"
+gg "deny  env -C /repo reset"        deny  "$W" "env -C $R git reset --hard"
 gg "allow heredoc with git reset"    allow "$R" $'cat <<\'EOF\'\ngit reset --hard\nEOF'
 
 # ---------------------------------------------------------------------------
