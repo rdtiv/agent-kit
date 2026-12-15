@@ -6,8 +6,9 @@
 //     or a Vercel CLI auth file exists) and reminders are not disabled;
 //   - the session runs in a seat role (agent_type has a charter in ~/.claude/charters);
 //   - it has not been reminded in the last hour (checked before reading the transcript);
-//   - since its last `board.py` / `board.mjs` status or checkout call, the seat did real
-//     work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
+//   - since its last Board write (`board.py`/`board.mjs` status or checkout, or direct
+//     `vercel board`/`vb` post, reply, edit, or mutating `tasks` subcommand), the seat did
+//     real work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
 //     or `gh pr create`;
 //   - this stop was not itself caused by a stop hook (no loops).
 // Anything unexpected (no transcript, odd input) and it stays silent: fail-open.
@@ -18,7 +19,8 @@ import { join } from "node:path";
 const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
-const BOARD_POST = /\bboard\.(?:py|mjs)\s+(?:status|checkout)\b/;
+const BOARD_POST =
+  /\b(?:board\.(?:py|mjs)\s+(?:status|checkout)|(?:vercel\s+board|vb)(?:\s+--?[a-z0-9-]+(?:=\S+|\s+(?!-)\S+)?)*\s+(?:post|reply|edit|tasks\s+(?:create|claim|run|renew|release|complete|fail|block|unblock|reopen|assign|needs|cancel)))\b/;
 
 function quiet() {
   process.exit(0);

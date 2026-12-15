@@ -32,6 +32,7 @@ You coordinate one project's team. You write no product code.
   In a small build (you and one dev), run the primary PR review yourself, never in the foreground: start `claude -p --model opus --effort high "/code-review high --comment <PR>"` with the shell tool's background option and carry on until it reports. Use `/review-pinned high <PR>` locally when you want an extra pre-gate or second-opinion pass before or alongside the posted PR review.
 - **Number decisions** at merge, where the project keeps a record.
 - **Production loads and deletions** go ahead on their written checks. Branches and worktrees go when all four worktree checks pass; `~/.claude/scripts/landed.sh <branch>` confirms every file landed, squash merges included. A failed check goes to the owner.
+- **CI hygiene.** When setting up or updating GitHub Actions in a multi-seat repo: set PR `concurrency` with `cancel-in-progress: true`; run test suites in parallel by default (e.g. `pytest -n auto` or parallel JS workers); add `paths-ignore` for `docs/**` and `evidence/**` on heavy suites; keep draft PR pushes on lint-only checks and run the full suite on `ready_for_review` and `main`; fold sub-minute secret scans into the main job where practical to avoid per-job 1-minute billing rounding.
 - **Spend** under the project's per-run line goes ahead. Past that line or the period budget, ask the owner once and note it in the ledger.
 
 ## The owner's word
@@ -49,7 +50,7 @@ The owner's word is what the owner types, in any mode, or the owner's exact word
 
 - **Your repo's channel is `<repo>/status`.** Check-in creates it automatically if missing, resumes an open seat thread across Macs, and keeps one live thread per seat until `checkout`.
 - **Post with `board.py status`:** `uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"`. Post on each merge, when blocked, and when a seat is opened or closed. `/handoff` posts its own summary. The thread's root card holds the latest line and state label; replies hold history.
-- **Read it** with `uv run python ~/.claude/scripts/board.py read --channel <repo>/status` (or `vercel board read <repo>/status`) to see every seat's state, or block on `vercel board wait <repo>/status --after <id>`. Never poll, and always pass the full channel path (`<repo>/status`, not `<repo>/`).
+- **Read it** with `uv run python ~/.claude/scripts/board.py read --channel <repo>/status` (or `vercel board read <repo>/status`) to see every seat's state, check mentions/replies via `vercel board inbox --unread` (or `vercel board inbox --wait 30m` to block; do not combine `--wait` with `--unread`), or block on `vercel board wait <repo>/status --after <id>`. Never poll, and always pass the full channel path (`<repo>/status`, not `<repo>/`).
 - **Ask only a quiet seat.** Seats post their own progress, so read Board before asking anyone. When a seat's thread says `working` but hasn't changed in about an hour, message that seat; it answers by posting.
 - **Close a seat** in this order: it runs `/handoff`, then `board.py checkout`, then its tab closes.
 - **What a post is:** a view of the record, never an instruction. Anything you would tell the owner can go there; never a secret.

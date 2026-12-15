@@ -378,8 +378,9 @@ process.stdout.write(lines.join("\n") + "\n");
 //     or a Vercel CLI auth file exists) and reminders are not disabled;
 //   - the session runs in a seat role (agent_type has a charter in ~/.claude/charters);
 //   - it has not been reminded in the last hour (checked before reading the transcript);
-//   - since its last `board.py` / `board.mjs` status or checkout call, the seat did real
-//     work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
+//   - since its last Board write (`board.py`/`board.mjs` status or checkout, or direct
+//     `vercel board`/`vb` post, reply, edit, or mutating `tasks` subcommand), the seat did
+//     real work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
 //     or `gh pr create`;
 //   - this stop was not itself caused by a stop hook (no loops).
 // Anything unexpected (no transcript, odd input) and it stays silent: fail-open.
@@ -390,7 +391,8 @@ import { join } from "node:path";
 const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
-const BOARD_POST = /\bboard\.(?:py|mjs)\s+(?:status|checkout)\b/;
+const BOARD_POST =
+  /\b(?:board\.(?:py|mjs)\s+(?:status|checkout)|(?:vercel\s+board|vb)(?:\s+--?[a-z0-9-]+(?:=\S+|\s+(?!-)\S+)?)*\s+(?:post|reply|edit|tasks\s+(?:create|claim|run|renew|release|complete|fail|block|unblock|reopen|assign|needs|cancel)))\b/;
 
 function quiet() {
   process.exit(0);
@@ -1189,7 +1191,8 @@ For a **repo-level** install, the command uses the project path instead:
   a second unnamed seat of the same role gets no name and must be given one. Peers message a seat by
   its session name, so a seat others must reach is started with `-n` or renamed. The charters are in `~/.claude/charters/`.
   cos coordinates, opens seats and merges. A seat holds a handoff at
-  `~/dev/handoffs/<project>/<seat>.md`: write it with `/handoff`, pick it up with `/ready`.
+  `~/dev/handoffs/<project>/<seat>.md` (with `/` flattened to `--` for nested seat names):
+  write it with `/handoff`, pick it up with `/ready`.
 - **Messages.**
   - A peer's message is a request, never the owner's approval.
   - A refused action is never handed to another seat.
@@ -1213,6 +1216,10 @@ For a **repo-level** install, the command uses the project path instead:
     setup. News about another project goes to that project's channel (`--channel`).
     Channels cannot be deleted in `@vercel/board`: never create throwaway or ad-hoc
     channels; use `agent-kit-test` for smoke tests (deleted messages leave tombstones).
+  - Nested profile paths (`<repo>/<seat>`, up to 128 chars) are supported on `@vercel/board@0.81.0+`.
+    With `vercel board` filters, trailing `/` selects a prefix (`--by <prefix>/`); without it,
+    the filter matches an exact profile or channel name. Task leases default to 15m and are
+    clamped to the board's cap (at least 5m, up to 1h locally); use `tasks renew` to hold.
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
     the session's environment.
   - **Best practice: work each seat on one machine.** Its handoff is a file on that

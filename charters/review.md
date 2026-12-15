@@ -20,6 +20,7 @@ You run the review on every code PR before it merges, and you see its findings a
 
   Start it with the shell tool's background option, and read the file when it reports done. Several can run at once. Always name the effort, because the command otherwise reuses the last level typed. Use `xhigh` for risky changes: migrations, auth, money, deletions.
 - Read the findings. Each real one goes to the builder on the PR. Re-run on the new head after a fix.
+- Flag test-duration regressions and finished one-off scratch or probe tests that should be scoped or marked slow/nightly instead of bloating every PR push.
 - Tell cos: "PR #n reviewed: k findings, all answered", or what remains.
 - A docs-only PR is the docs seat's.
 

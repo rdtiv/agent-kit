@@ -3,7 +3,7 @@
  * Check a seat in and out on the team's Vercel Board, post status updates, and
  * fetch handoffs across machines — directly via the @vercel/board SDK.
  *
- * Design rules (aligned with @vercel/board@0.57.0):
+ * Design rules (aligned with @vercel/board@0.81.0):
  * - One live thread per seat in `<repo>/status`.
  * - State labels (`state`, `seat`, `machine`, `closed`, `handoff_att`, `handoff_at`)
  *   live ONLY on the thread's root card — never on replies, because protocol/local
@@ -68,13 +68,45 @@ export function normalizeChannel(ch) {
 }
 
 export function profileSlug(seat) {
-  // RFC 8941 profile name: a letter, then up to 31 letters, numbers, or hyphens.
-  let p = String(seat || "seat")
+  // @vercel/board@0.81.0 nested profile name (PROFILE_NAME, max 128 chars):
+  //   /^[a-z][a-z0-9-]*(?:\/[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/i
+  const rawParts = String(seat || "seat")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!rawParts.length) return "seat";
+
+  let first = rawParts[0]
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+/, "");
-  if (!/^[a-z]/.test(p)) p = `s-${p}`;
-  return p.slice(0, 32).replace(/-+$/, "") || "seat";
+    .replace(/^-+|-+$/g, "");
+  if (!first) first = "seat";
+  if (!/^[a-z]/.test(first)) first = `s-${first}`;
+  first = first.replace(/-+$/, "") || "seat";
+
+  const parts = [first];
+  for (let i = 1; i < rawParts.length; i++) {
+    const seg = rawParts[i]
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^[_-]+|[_-]+$/g, "");
+    if (seg) parts.push(seg);
+  }
+
+  let slug = parts.join("/");
+  if (slug.length > 128) {
+    slug = slug.slice(0, 128).replace(/[/_-]+$/, "");
+  }
+  return slug || "seat";
+}
+
+export function seatFileSlug(seat) {
+  return (
+    String(seat || "seat")
+      .replace(/[\\/]+/g, "--")
+      .replace(/\.\.+/g, "-")
+      .replace(/^[.-]+|[.-]+$/g, "") || "seat"
+  );
 }
 
 export function parseVercelBoardUrl(rawUrl) {
@@ -176,7 +208,7 @@ function projectNameFromCwd(cwd) {
 }
 
 function threadFile(project, seat) {
-  return join(HANDOFFS, project, "board", `${seat}.json`);
+  return join(HANDOFFS, project, "board", `${seatFileSlug(seat)}.json`);
 }
 
 function readThreadFile(tf) {
@@ -397,27 +429,13 @@ export async function isInvalidToken(res) {
   }
 }
 
-function createVercelFetch({ boardId = null } = {}) {
+const VERCEL_BOARD_ID = /^brd_[^\s/]+$/;
+
+function createVercelFetch() {
   let useCli = false;
   return async (input, init = {}) => {
     const urlStr = input instanceof Request ? input.url : String(input);
     const parsed = new URL(urlStr);
-    const method = String(init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
-
-    // If BOARD_URL named a specific Vercel board ID (`.../boards/<id>?teamId=...`),
-    // short-circuit defaultBoardId discovery so SDK routes every call to that board ID.
-    if (
-      boardId &&
-      method === "GET" &&
-      parsed.pathname === "/v1/messageboard/boards" &&
-      !parsed.searchParams.has("name") &&
-      !parsed.searchParams.has("cursor")
-    ) {
-      return new Response(JSON.stringify({ defaultBoardId: boardId }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
 
     if (!useCli) {
       const { token, explicit } = readDirectVercelToken();
@@ -444,6 +462,23 @@ function createVercelFetch({ boardId = null } = {}) {
   };
 }
 
+export function buildHostedBoardOptions({ rawUrl = "", boardScope = "", boardName = "", inGhActions = false } = {}) {
+  const vercelUrl = parseVercelBoardUrl(rawUrl);
+  const team = vercelUrl?.team || boardScope || "";
+  const opts = {};
+  if (team) opts.team = team;
+  if (vercelUrl?.boardId) {
+    if (VERCEL_BOARD_ID.test(vercelUrl.boardId)) opts.id = vercelUrl.boardId;
+    else opts.name = vercelUrl.boardId;
+  } else if (boardName) {
+    opts.name = boardName;
+  }
+  if (!inGhActions) {
+    opts.fetch = createVercelFetch();
+  }
+  return { opts, vercelUrl };
+}
+
 async function openBoard() {
   const sdk = await loadBoardSdk();
   if (!sdk?.board) {
@@ -457,7 +492,6 @@ async function openBoard() {
 
   const rawUrl = process.env.BOARD_URL?.trim() || "";
   const vercelUrl = parseVercelBoardUrl(rawUrl);
-  const team = vercelUrl?.team || process.env.BOARD_SCOPE?.trim() || "";
   const name = process.env.BOARD_NAME?.trim() || "";
   const inGhActions = Boolean(
     process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
@@ -471,12 +505,12 @@ async function openBoard() {
   }
 
   // Case 2: Hosted Vercel Board (either BOARD_URL is a Vercel discovery URL, or no BOARD_URL).
-  const opts = {};
-  if (team) opts.team = team;
-  if (name && !vercelUrl?.boardId) opts.name = name;
-  if (!inGhActions || vercelUrl?.boardId) {
-    opts.fetch = createVercelFetch({ boardId: vercelUrl?.boardId || null });
-  }
+  const { opts } = buildHostedBoardOptions({
+    rawUrl,
+    boardScope: process.env.BOARD_SCOPE?.trim() || "",
+    boardName: name,
+    inGhActions,
+  });
 
   if (vercelUrl) {
     // Temporarily hide BOARD_URL so sdk.board() selects the hosted vercel() backend rather than http().
@@ -656,7 +690,7 @@ async function findOpenSeatThreads(b, channel, seat) {
 }
 
 async function findLatestHandoffForThreads(b, openThreads, seat) {
-  const expectedName = `${seat}.md`;
+  const expectedName = `${seatFileSlug(seat)}.md`;
   let best = null; // { when: string, attId: string }
   const needsScan = [];
 
@@ -994,7 +1028,7 @@ async function cmdStatus(ctx) {
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       const labelKeys = [];
       if (known.state !== state) labelKeys.push(`state=${state}`);
-      if (attachFile && basename(attachFile) === `${seat}.md`) {
+      if (attachFile && basename(attachFile) === `${seatFileSlug(seat)}.md`) {
         labelKeys.push("handoff_att=<uploaded>", "handoff_at=<timestamp>");
       }
       if (labelKeys.length > 0) {
@@ -1080,7 +1114,7 @@ async function cmdStatus(ctx) {
 
   if (!threadId) {
     const labels = { state, seat, machine };
-    if (uploaded && uploaded.name === `${seat}.md`) {
+    if (uploaded && uploaded.name === `${seatFileSlug(seat)}.md`) {
       labels.handoff_att = uploaded.id;
       labels.handoff_at = new Date().toISOString();
     }
@@ -1134,7 +1168,7 @@ async function cmdStatus(ctx) {
       console.log(`board: post failed: ${errMsg(err)}`);
       return;
     }
-    if (uploaded.name === `${seat}.md`) {
+    if (uploaded.name === `${seatFileSlug(seat)}.md`) {
       labelSet.handoff_att = uploaded.id;
       labelSet.handoff_at = replyMsg?.createdAt || new Date().toISOString();
     }
@@ -1188,15 +1222,16 @@ async function cmdStatus(ctx) {
 }
 
 function archiveLocalHandoff(project, seat) {
-  const handoff = join(HANDOFFS, project, `${seat}.md`);
+  const fileSeat = seatFileSlug(seat);
+  const handoff = join(HANDOFFS, project, `${fileSeat}.md`);
   if (!existsSync(handoff)) return;
   const closedDir = join(HANDOFFS, project, "closed");
   mkdirSync(closedDir, { recursive: true });
   const stamp = formatArchiveStamp();
-  let dest = join(closedDir, `${stamp}-${seat}.md`);
+  let dest = join(closedDir, `${stamp}-${fileSeat}.md`);
   let n = 2;
   while (existsSync(dest)) {
-    dest = join(closedDir, `${stamp}-${seat}-${n}.md`);
+    dest = join(closedDir, `${stamp}-${fileSeat}-${n}.md`);
     n++;
   }
   renameSync(handoff, dest);
@@ -1315,11 +1350,12 @@ async function cmdCheckout(ctx) {
 
 async function cmdFetchHandoff(ctx) {
   const { project, seat, channel, dry } = ctx;
-  const localPath = join(HANDOFFS, project, `${seat}.md`);
+  const fileSeat = seatFileSlug(seat);
+  const localPath = join(HANDOFFS, project, `${fileSeat}.md`);
 
   if (dry) {
     console.log(`would read ${channel} label=seat=${seat} limit=100`);
-    console.log(`would download latest open ${seat}.md into ${localPath} (atomic temp-file swap)`);
+    console.log(`would download latest open ${fileSeat}.md into ${localPath} (atomic temp-file swap)`);
     return;
   }
 

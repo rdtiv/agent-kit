@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * End-to-end integration tests for scripts/board.mjs (and scripts/board.py)
- * exercising the real @vercel/board@0.57.0 SDK over HTTP, hosted Vercel URL +
+ * exercising the real @vercel/board@0.81.0 SDK over HTTP, hosted Vercel URL +
  * Keychain/DPoP CLI fallback, fault-injection recovery, and (on Node >= 22.18)
  * the real @vercel/board/backend-local SQLite server.
  */
@@ -30,7 +30,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, "..");
 const BOARD_MJS = join(REPO_DIR, "scripts", "board.mjs");
 
-const { parseVercelBoardUrl, parseRawHttpResponse, startedBeforeToday, isInvalidToken } = await import(pathToFileURL(BOARD_MJS).href);
+const { parseVercelBoardUrl, parseRawHttpResponse, buildHostedBoardOptions, profileSlug, seatFileSlug, startedBeforeToday, isInvalidToken } = await import(pathToFileURL(BOARD_MJS).href);
 
 function createMockBoardServer() {
   let nextMsg = 1;
@@ -770,6 +770,86 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     assert.equal(roots.length, 2, "no third card");
     assert.match(mock.messages.get(todayTwin.id).text, /posting today/);
     assert.equal(JSON.parse(readFileSync(twinTf, "utf8")).thread, todayTwin.id);
+  });
+
+  // 17f. @vercel/board@0.81.0 nested profile paths & safe local handoff filenames.
+  const PROFILE_NAME_081 = /^[a-z][a-z0-9-]*(?:\/[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/i;
+  check("profileSlug supports @vercel/board@0.81.0 nested `/` paths (<= 128 chars) and seatFileSlug stays flat", () => {
+    assert.equal(profileSlug("app-cos"), "app-cos");
+    assert.equal(profileSlug("123"), "s-123");
+    assert.equal(profileSlug("jamak-fabric/cos"), "jamak-fabric/cos");
+    assert.equal(profileSlug("jamak-fabric/agy_review"), "jamak-fabric/agy_review");
+    assert.equal(profileSlug("123/456"), "s-123/456");
+    assert.equal(profileSlug("---/dev"), "seat/dev");
+    const longNested = `proj/${"a".repeat(120)}_tail`;
+    const sluggedLong = profileSlug(longNested);
+    assert.ok(sluggedLong.length <= 128);
+    for (const sample of [
+      "app-cos",
+      "123",
+      "",
+      "jamak-fabric/cos",
+      "jamak-fabric/agy_review",
+      "123/456",
+      "---/dev",
+      longNested,
+    ]) {
+      assert.match(profileSlug(sample), PROFILE_NAME_081, `invalid 0.81.0 profileSlug for ${sample}`);
+    }
+    assert.equal(seatFileSlug("app-cos"), "app-cos");
+    assert.equal(seatFileSlug("jamak-fabric/agy-review"), "jamak-fabric--agy-review");
+    assert.equal(seatFileSlug("../escape/dev"), "escape--dev");
+    assert.equal(seatFileSlug(".foo"), "foo");
+    assert.equal(seatFileSlug("."), "seat");
+    assert.equal(seatFileSlug("/.foo"), "foo");
+
+    // Hosted Vercel URL option routing: brd_* uses opts.id, non-brd_* uses opts.name, GH Actions keeps native OIDC.
+    const byId = buildHostedBoardOptions({
+      rawUrl: "https://api.vercel.com/v1/messageboard/boards/brd_abc123?teamId=team_1",
+      inGhActions: false,
+    });
+    assert.equal(byId.opts.id, "brd_abc123");
+    assert.equal(byId.opts.name, undefined);
+    assert.equal(byId.opts.team, "team_1");
+    assert.equal(typeof byId.opts.fetch, "function");
+
+    const byName = buildHostedBoardOptions({
+      rawUrl: "https://api.vercel.com/v1/messageboard/boards/General?teamId=team_1",
+      inGhActions: false,
+    });
+    assert.equal(byName.opts.id, undefined);
+    assert.equal(byName.opts.name, "General");
+
+    const inGha = buildHostedBoardOptions({
+      rawUrl: "https://api.vercel.com/v1/messageboard/boards/brd_abc123?teamId=team_1",
+      inGhActions: true,
+    });
+    assert.equal(inGha.opts.id, "brd_abc123");
+    assert.equal(inGha.opts.fetch, undefined);
+  });
+
+  const homeNestedA = join(scratch, "home-nested-a");
+  const homeNestedB = join(scratch, "home-nested-b");
+  mkdirSync(homeNestedA, { recursive: true });
+  mkdirSync(homeNestedB, { recursive: true });
+  const nestedSeat = "my-app/agy-review";
+  await runBoard(homeNestedA, ["checkin", "--seat", nestedSeat, "--project", "My.App", "--role", "review"]);
+  const nestedHandoffA = join(homeNestedA, "dev", "handoffs", "My.App", `${seatFileSlug(nestedSeat)}.md`);
+  mkdirSync(dirname(nestedHandoffA), { recursive: true });
+  writeFileSync(nestedHandoffA, "# Nested profile handoff\n", "utf8");
+  await runBoard(homeNestedA, ["status", "handoff", "nested handoff", "--attach", nestedHandoffA, "--seat", nestedSeat, "--project", "My.App", "--role", "review"]);
+  const nestedFetch = await runBoard(homeNestedB, ["fetch-handoff", "--seat", nestedSeat, "--project", "My.App"]);
+  await runBoard(homeNestedA, ["checkout", "done", "--seat", nestedSeat, "--project", "My.App", "--role", "review"]);
+  check("nested `/` seat checks in, attaches/fetches handoff with flat local filename, and archives cleanly on checkout", () => {
+    assert.match(nestedFetch, /fetched the handoff/);
+    const fetchedPath = join(homeNestedB, "dev", "handoffs", "My.App", `${seatFileSlug(nestedSeat)}.md`);
+    assert.equal(readFileSync(fetchedPath, "utf8"), "# Nested profile handoff\n");
+    const closedDir = join(homeNestedA, "dev", "handoffs", "My.App", "closed");
+    assert.ok(existsSync(closedDir), "expected closed archive dir");
+    assert.ok(
+      readdirSync(closedDir).some((f) => f.endsWith(`-${seatFileSlug(nestedSeat)}.md`)),
+      "expected archived nested seat handoff",
+    );
   });
 
   // 18. Fail-open: unreachable board still exits 0.

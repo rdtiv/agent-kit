@@ -165,6 +165,14 @@ def live_sessions(exclude: str | None = None) -> list[dict]:
     return out
 
 
+def seat_file_slug(seat: str | None) -> str:
+    """Safe flat filename stem for a seat name (mirrors board.mjs seatFileSlug)."""
+    s = re.sub(r"[\\/]+", "--", str(seat or "seat"))
+    s = re.sub(r"\.\.+", "-", s)
+    s = re.sub(r"^[.-]+|[.-]+$", "", s)
+    return s or "seat"
+
+
 def main() -> None:
     rec = session_record()
     if not rec:
@@ -174,7 +182,7 @@ def main() -> None:
     name = seat_name(rec, project)
     main_t, _ = find_transcripts(rec["sessionId"])
     t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "effort": None}
-    path = HANDOFFS / project / f"{name}.md" if name else None
+    path = HANDOFFS / project / f"{seat_file_slug(name)}.md" if name else None
     out = {
         "seat": name,
         "session_id": rec["sessionId"],

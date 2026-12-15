@@ -5,6 +5,6 @@
   "type": "module",
   "description": "Pinned @vercel/board SDK runtime installed by agent-kit into ~/.claude/lib/board",
   "dependencies": {
-    "@vercel/board": "0.57.0"
+    "@vercel/board": "0.81.0"
   }
 }
