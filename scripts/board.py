@@ -48,6 +48,7 @@ VALUE_FLAGS = {
     "--seat",
     "--project",
     "--role",
+    "--runtime",
     "--attach",
     "--id",
     "--limit",
@@ -135,17 +136,24 @@ def main() -> None:
     # Cross-platform commands (macOS, Linux, Windows) must never invoke Unix `ps`
     # (via `seat.session_record`) or `git` before delegating to Node.
     if sub not in {"register-machine", "machines", "sweep"}:
-        rec = session_record() or {}
+        env_seat = os.environ.get("AGENT_KIT_SEAT", "").strip()
+        env_role = os.environ.get("AGENT_KIT_ROLE", "").strip()
+        env_runtime = os.environ.get("AGENT_KIT_RUNTIME", "").strip()
+        non_claude_env = bool(env_seat) and env_runtime.lower() not in ("", "claude")
+
+        rec = {} if non_claude_env else (session_record() or {})
         cwd = rec.get("cwd") or os.getcwd()
         project = project_name(cwd)
 
         if not has_flag(argv, "--project"):
             extra.extend(["--project", project])
         if not has_flag(argv, "--role"):
-            role = role_of(rec) or "session"
+            role = (env_role if non_claude_env else (role_of(rec) or env_role)) or "session"
             extra.extend(["--role", role])
+        if not has_flag(argv, "--runtime") and env_runtime:
+            extra.extend(["--runtime", env_runtime])
         if sub not in NON_SEAT_COMMANDS and not has_flag(argv, "--seat"):
-            seat = seat_name(rec, project) if rec else None
+            seat = env_seat if non_claude_env else ((seat_name(rec, project) if rec else None) or env_seat or None)
             if seat:
                 extra.extend(["--seat", seat])
 

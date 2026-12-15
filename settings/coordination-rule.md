@@ -8,11 +8,12 @@
 ## How the team works
 
 - **Seats.** A project is run by long-lived seats, each started in its role with
-  `claude --agent <role> -n <seat>`, one name per seat (`<project>-dev2` for a second
-  dev). In a repo whose `.claude/settings.json` sets `"agent": "<role>"`, plain `claude`
+  `seat <role> [seat]` (`claude --agent <role> -n <seat>` for Claude, or
+  `seat <role> <seat> --runtime agy|grok` for interactive Antigravity / Grok Build seats),
+  one name per seat (`<project>-dev2` for a second dev). In a repo whose `.claude/settings.json` sets `"agent": "<role>"`, plain `claude`
   starts that role, and its handoff is filed as `<project>-<role>` (`ops` for the ops seat);
   a second unnamed seat of the same role gets no name and must be given one. Peers message a seat by
-  its session name, so a seat others must reach is started with `-n` or renamed. The charters are in `~/.claude/charters/`.
+  its session name, so a seat others must reach is started with `seat`/`-n` or renamed. The charters are in `~/.claude/charters/`.
   cos coordinates, opens seats and merges. A seat holds a handoff at
   `~/dev/handoffs/<project>/<seat>.md` (with `/` flattened to `--` for nested seat names):
   write it with `/handoff`, pick it up with `/ready`.

@@ -53,9 +53,9 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HANDOFFS = join(homedir(), "dev", "handoffs");
 
-const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--dry-run]
+const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--runtime <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--runtime <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--runtime <name>] [--if-open] [--dry-run]
        node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--force] [--stdout] [--dry-run]
        node ~/.claude/scripts/board.mjs inbox [--seat <name>] [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs read [--channel <path>] [--label k=v] [--limit <n>] [--json] [--dry-run]
@@ -65,6 +65,15 @@ const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>
 
 Can also be invoked via the compatible shim: uv run python ~/.claude/scripts/board.py ...
 Board trouble never stops a seat: every command exits 0 and prints what went wrong.`;
+
+export function normalizeRuntime(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return null;
+  if (s === "claude" || s === "claude-code") return "claude";
+  if (s === "agy" || s === "antigravity" || s === "gemini") return "gemini";
+  if (s === "grok" || s === "grok-build") return "grok";
+  return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : null;
+}
 
 export function channelSlug(name) {
   const slug = String(name || "")
@@ -1171,6 +1180,8 @@ function parseArgs(rawArgv) {
     seat: null,
     project: null,
     role: null,
+    runtime: null,
+    ifOpen: false,
     attach: null,
     id: null,
     limit: 20,
@@ -1209,6 +1220,8 @@ function parseArgs(rawArgv) {
       opts.includeCos = true;
     } else if (a === "--apply") {
       opts.apply = true;
+    } else if (a === "--if-open") {
+      opts.ifOpen = true;
     } else if (a === "--channel" && i + 1 < rawArgv.length) {
       opts.channel = rawArgv[++i];
     } else if (a === "--seat" && i + 1 < rawArgv.length) {
@@ -1217,6 +1230,8 @@ function parseArgs(rawArgv) {
       opts.project = rawArgv[++i];
     } else if (a === "--role" && i + 1 < rawArgv.length) {
       opts.role = rawArgv[++i];
+    } else if (a === "--runtime" && i + 1 < rawArgv.length) {
+      opts.runtime = rawArgv[++i];
     } else if (a === "--attach" && i + 1 < rawArgv.length) {
       opts.attach = rawArgv[++i];
     } else if (a === "--id" && i + 1 < rawArgv.length) {
@@ -1265,17 +1280,24 @@ function parseArgs(rawArgv) {
 }
 
 async function cmdCheckin(ctx) {
-  const { channel, seat, role, machine, tf, dry } = ctx;
+  const { channel, seat, role, runtime, machine, tf, dry } = ctx;
   const me = { role, machine };
   const stamp = formatClock();
   const profile = profileSlug(seat);
   const text = cardText(seat, "working", "checked in", me);
+  const runtimeLabel = runtime && runtime !== "claude" ? runtime : null;
+  const baseLabels = {
+    state: "working",
+    seat,
+    machine,
+    ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+  };
 
   if (dry) {
     console.log(`would lookup open thread in ${channel} for seat=${seat}`);
     console.log("would post a fresh card instead if the open one started on an earlier day");
     console.log(
-      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}`,
+      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
     );
     console.log(`would read ${channel} --limit 8`);
     return;
@@ -1306,11 +1328,19 @@ async function cmdCheckin(ctx) {
     try {
       const msg = await rollOverToFreshCard(client, channel, seat, me, earlier, scan, {
         text,
-        labels: { state: "working", seat, machine },
+        labels: baseLabels,
       });
       threadId = msg?.id || null;
       if (threadId) {
-        writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
+        writeThreadFile(tf, {
+          channel,
+          thread: threadId,
+          at: stamp,
+          role,
+          machine,
+          state: "working",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+        });
       }
       console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
     } catch (err) {
@@ -1324,8 +1354,14 @@ async function cmdCheckin(ctx) {
     threadId = primary.id;
     const prevLabels = primary.labels || {};
     const labelSet = {};
+    const labelUnset = [];
     if (prevLabels.state !== "working") labelSet.state = "working";
     if (prevLabels.machine !== machine) labelSet.machine = machine;
+    if (runtimeLabel && prevLabels.runtime !== runtimeLabel) {
+      labelSet.runtime = runtimeLabel;
+    } else if (runtime === "claude" && prevLabels.runtime) {
+      labelUnset.push("runtime");
+    }
 
     // Preserve any newer handoff from duplicate open threads BEFORE superseding them.
     const dups = openThreads.slice(1);
@@ -1351,9 +1387,12 @@ async function cmdCheckin(ctx) {
     // Write primary labels FIRST and verify success before closing any duplicate thread
     // so a carried-forward handoff pointer is never lost if primary labeling fails.
     let labelOk = true;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       try {
-        await client.label(threadId, { set: labelSet });
+        const labelPatch = {};
+        if (Object.keys(labelSet).length > 0) labelPatch.set = labelSet;
+        if (labelUnset.length > 0) labelPatch.unset = labelUnset;
+        await client.label(threadId, labelPatch);
       } catch (err) {
         labelOk = false;
         canCloseDups = false;
@@ -1380,6 +1419,8 @@ async function cmdCheckin(ctx) {
       console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
     }
     const recordedState = labelOk ? "working" : prevLabels.state || "working";
+    const recordedRuntime =
+      runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
     writeThreadFile(tf, {
       channel,
       thread: threadId,
@@ -1387,17 +1428,26 @@ async function cmdCheckin(ctx) {
       role,
       machine,
       state: recordedState,
+      ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
     });
     console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
   } else {
     try {
       const msg = await client.post(channel, {
         text,
-        labels: { state: "working", seat, machine },
+        labels: baseLabels,
       });
       threadId = msg?.id || null;
       if (threadId) {
-        writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
+        writeThreadFile(tf, {
+          channel,
+          thread: threadId,
+          at: stamp,
+          role,
+          machine,
+          state: "working",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+        });
       } else {
         console.log("board: the check-in posted, but its id was missing; status posts will start new threads");
       }
@@ -1412,7 +1462,7 @@ async function cmdCheckin(ctx) {
 }
 
 async function cmdStatus(ctx) {
-  const { args, opts, channel, home, elsewhere, seat, role, machine, known, tf, dry } = ctx;
+  const { args, opts, channel, home, elsewhere, seat, role, runtime, machine, known, tf, dry } = ctx;
   const state = args[1] || "";
   const line = args[2] || "";
   if (!STATES.has(state) || !line) {
@@ -1455,6 +1505,8 @@ async function cmdStatus(ctx) {
   }
 
   const info = { role: known.role || role, machine: known.machine || machine };
+  const effectiveRuntime = runtime || normalizeRuntime(known.runtime);
+  const runtimeLabel = effectiveRuntime && effectiveRuntime !== "claude" ? effectiveRuntime : null;
   const card = cardText(seat, state, line, info);
   let threadId = known.thread || null;
 
@@ -1466,6 +1518,7 @@ async function cmdStatus(ctx) {
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       const labelKeys = [];
       if (known.state !== state) labelKeys.push(`state=${state}`);
+      if (runtimeLabel && known.runtime !== runtimeLabel) labelKeys.push(`runtime=${runtimeLabel}`);
       if (attachFile && basename(attachFile) === `${seatFileSlug(seat)}.md`) {
         labelKeys.push("handoff_att=<uploaded>", "handoff_at=<timestamp>");
       }
@@ -1474,7 +1527,7 @@ async function cmdStatus(ctx) {
       }
     } else {
       console.log(
-        `would post ${home} ${card} --as ${profile} labels=state=${state},seat=${seat},machine=${machine}`,
+        `would post ${home} ${card} --as ${profile} labels=state=${state},seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
       );
     }
     return;
@@ -1488,17 +1541,20 @@ async function cmdStatus(ctx) {
   // checkout/checkin never writes onto a closed thread or leaves the active root stale.
   let prevState = known.state || null;
   let remoteMachine = null;
+  let remoteRuntime = null;
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
     const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
     if (liveMatch) {
       prevState = liveMatch.message.labels?.state || null;
       remoteMachine = liveMatch.message.labels?.machine || null;
+      remoteRuntime = liveMatch.message.labels?.runtime || null;
     } else if (lookup.threads.length > 0) {
       const live = lookup.threads[0].message;
       threadId = live.id;
       prevState = live.labels?.state || null;
       remoteMachine = live.labels?.machine || null;
+      remoteRuntime = live.labels?.runtime || null;
       info.machine = machine;
     } else {
       // Cached thread was closed elsewhere; start a fresh open thread.
@@ -1524,6 +1580,7 @@ async function cmdStatus(ctx) {
         threadId = todayCard.id;
         prevState = todayCard.labels?.state || null;
         remoteMachine = todayCard.labels?.machine || null;
+        remoteRuntime = todayCard.labels?.runtime || null;
       } else {
         const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
         rollScan = await scanEarlierCards(b, earlier, seat);
@@ -1556,7 +1613,12 @@ async function cmdStatus(ctx) {
   const isSeatHandoff = Boolean(uploaded && uploaded.name === `${seatFileSlug(seat)}.md`);
 
   if (!threadId) {
-    const labels = { state, seat, machine };
+    const labels = {
+      state,
+      seat,
+      machine,
+      ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+    };
     if (isSeatHandoff) {
       labels.handoff_att = uploaded.id;
       labels.handoff_at = new Date().toISOString();
@@ -1580,6 +1642,7 @@ async function cmdStatus(ctx) {
           role: info.role,
           machine,
           state,
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
         });
       }
       if (isSeatHandoff && attachBuf) {
@@ -1605,8 +1668,14 @@ async function cmdStatus(ctx) {
   };
 
   const labelSet = {};
+  const labelUnset = [];
   if (prevState !== state) labelSet.state = state;
   if (remoteMachine && remoteMachine !== machine) labelSet.machine = machine;
+  if (runtimeLabel && remoteRuntime !== runtimeLabel) {
+    labelSet.runtime = runtimeLabel;
+  } else if (effectiveRuntime === "claude" && remoteRuntime) {
+    labelUnset.push("runtime");
+  }
 
   let labelOk = true;
   if (uploaded) {
@@ -1624,9 +1693,12 @@ async function cmdStatus(ctx) {
     }
     const updateOps = [client.edit(threadId, liveCard)];
     let labelIdx = -1;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       labelIdx = updateOps.length;
-      updateOps.push(client.label(threadId, { set: labelSet }));
+      const patch = {};
+      if (Object.keys(labelSet).length > 0) patch.set = labelSet;
+      if (labelUnset.length > 0) patch.unset = labelUnset;
+      updateOps.push(client.label(threadId, patch));
     }
     const settled = await Promise.allSettled(updateOps);
     if (labelIdx !== -1 && settled[labelIdx].status === "rejected") {
@@ -1648,9 +1720,12 @@ async function cmdStatus(ctx) {
     // No attachment: run reply, card edit, and conditional label update in parallel.
     const ops = [client.reply(threadId, replyOpts), client.edit(threadId, liveCard)];
     let labelIdx = -1;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       labelIdx = ops.length;
-      ops.push(client.label(threadId, { set: labelSet }));
+      const patch = {};
+      if (Object.keys(labelSet).length > 0) patch.set = labelSet;
+      if (labelUnset.length > 0) patch.unset = labelUnset;
+      ops.push(client.label(threadId, patch));
     }
     const settled = await Promise.allSettled(ops);
     if (settled[0].status === "rejected") {
@@ -1667,6 +1742,8 @@ async function cmdStatus(ctx) {
     }
   }
 
+  const recordedRuntime =
+    runtimeLabel || (effectiveRuntime === "claude" ? null : normalizeRuntime(remoteRuntime));
   writeThreadFile(tf, {
     channel: home,
     thread: threadId,
@@ -1674,6 +1751,7 @@ async function cmdStatus(ctx) {
     role: info.role,
     machine,
     state: labelOk ? state : prevState || known.state || "working",
+    ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
   });
   console.log(`board: ${state} posted`);
 }
@@ -1696,7 +1774,7 @@ function archiveLocalHandoff(project, seat) {
 }
 
 async function cmdCheckout(ctx) {
-  const { args, channel, home, elsewhere, project, seat, role, machine, known, tf, dry } = ctx;
+  const { args, opts, channel, home, elsewhere, project, seat, role, runtime, machine, known, tf, dry } = ctx;
   if (elsewhere) {
     console.log(`board: check-out is on the seat's own thread; ${channel} is left as it is`);
   }
@@ -1704,6 +1782,8 @@ async function cmdCheckout(ctx) {
   const stamp = formatClock();
   const profile = profileSlug(seat);
   const info = { role: known.role || role, machine: known.machine || machine };
+  const effectiveRuntime = runtime || normalizeRuntime(known.runtime);
+  const runtimeLabel = effectiveRuntime && effectiveRuntime !== "claude" ? effectiveRuntime : null;
   const card = cardText(seat, "off", line, info);
   let threadId = known.thread || null;
 
@@ -1712,8 +1792,12 @@ async function cmdCheckout(ctx) {
       console.log(`would reply ${threadId} [${seat}] ${line} · ${stamp} --as ${profile}`);
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       console.log(`would label ${threadId} state=off closed=true --as ${profile}`);
+    } else if (opts.ifOpen) {
+      console.log(`would skip checkout for ${seat} on ${home} if no open thread exists (--if-open)`);
     } else {
-      console.log(`would post ${home} ${card} --as ${profile} labels=state=off,seat=${seat},closed=true`);
+      console.log(
+        `would post ${home} ${card} --as ${profile} labels=state=off,seat=${seat},closed=true${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
+      );
     }
     return;
   }
@@ -1740,6 +1824,9 @@ async function cmdCheckout(ctx) {
       }
       archiveLocalHandoff(project, seat);
       console.log(`board: ${seat} already checked out`);
+      return;
+    } else if (opts.ifOpen) {
+      console.log(`board: ${seat} has no open thread; nothing to check out`);
       return;
     } else {
       threadId = null;
@@ -1788,7 +1875,13 @@ async function cmdCheckout(ctx) {
     try {
       await client.post(home, {
         text: card,
-        labels: { state: "off", seat, machine, closed: "true" },
+        labels: {
+          state: "off",
+          seat,
+          machine,
+          closed: "true",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+        },
       });
     } catch (err) {
       console.log(`board: check-out failed: ${errMsg(err)}`);
@@ -3017,7 +3110,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
     return;
   }
 
-  const seat = opts.seat;
+  const seat = opts.seat || process.env.AGENT_KIT_SEAT?.trim() || null;
   if (!seat) {
     const msg = "board: this session has no seat name, so it does not check in. Run /rename <seat> first.";
     logWarn(opts, msg);
@@ -3025,7 +3118,8 @@ export async function main(rawArgv = process.argv.slice(2)) {
     return;
   }
 
-  const role = opts.role || "session";
+  const role = opts.role || process.env.AGENT_KIT_ROLE?.trim() || "session";
+  const runtime = normalizeRuntime(opts.runtime || process.env.AGENT_KIT_RUNTIME);
   const machine = machineName();
   const tf = threadFile(project, seat);
   const saved = readThreadFile(tf);
@@ -3039,6 +3133,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
     project,
     seat,
     role,
+    runtime,
     machine,
     channel,
     explicit,

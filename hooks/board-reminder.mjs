@@ -64,6 +64,8 @@ try {
   quiet();
 }
 if (input.stop_hook_active) quiet();
+// Grok Build scans Claude settings.json hooks; its Stop event is passive and uses a different payload.
+if (process.env.GROK_HOOK_EVENT) quiet();
 
 const home = homedir();
 if (!boardConfigured(home)) quiet();

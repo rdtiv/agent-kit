@@ -25,6 +25,19 @@ HOME = Path.home() / ".claude"
 HANDOFFS = Path.home() / "dev" / "handoffs"
 
 
+def normalize_runtime(raw: str | None) -> str | None:
+    s = (raw or "").strip().lower()
+    if not s:
+        return None
+    if s in ("claude", "claude-code", "claudecode"):
+        return "claude"
+    if s in ("agy", "antigravity", "gemini", "gemini-cli"):
+        return "gemini"
+    if s in ("grok", "grok-build", "grokbuild"):
+        return "grok"
+    return s if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", s) else None
+
+
 def session_record() -> dict | None:
     """The session record of the nearest ancestor process that is a Claude Code session."""
     pid = os.getppid()
@@ -35,7 +48,10 @@ def session_record() -> dict | None:
                 return json.loads(rec.read_text())
             except ValueError:
                 return None
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            return None
         if not out or out == "0":
             return None
         pid = int(out)
@@ -174,10 +190,41 @@ def seat_file_slug(seat: str | None) -> str:
 
 
 def main() -> None:
-    rec = session_record()
+    env_seat = os.environ.get("AGENT_KIT_SEAT", "").strip()
+    env_role = os.environ.get("AGENT_KIT_ROLE", "").strip()
+    env_runtime = normalize_runtime(os.environ.get("AGENT_KIT_RUNTIME"))
+    non_claude_env = bool(env_seat) and env_runtime not in (None, "claude")
+
+    rec = None if non_claude_env else session_record()
     if not rec:
-        print("error: could not find the Claude Code session that ran this", file=sys.stderr)
-        raise SystemExit(1)
+        if not env_seat:
+            print("error: could not find the Claude Code session that ran this", file=sys.stderr)
+            raise SystemExit(1)
+        project = project_name(os.getcwd())
+        path = HANDOFFS / project / f"{seat_file_slug(env_seat)}.md"
+        out = {
+            "seat": env_seat,
+            "role": env_role or None,
+            "runtime": env_runtime,
+            "session_id": None,
+            "project": project,
+            "handoff": str(path),
+            "handoff_exists": bool(path.exists()),
+            "model": None,
+            "effort": None,
+            "context_tokens": 0,
+            "context_percent": 0.0,
+            "turns": 0,
+            "compactions": 0,
+            "now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+        }
+        if "--json" in sys.argv:
+            print(json.dumps(out, indent=1))
+            return
+        for k, v in out.items():
+            print(f"{k}: {v}")
+        return
+
     project = project_name(rec.get("cwd") or os.getcwd())
     name = seat_name(rec, project)
     main_t, _ = find_transcripts(rec["sessionId"])

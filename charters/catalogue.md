@@ -37,7 +37,7 @@ cos chooses a team from here and changes it as the work changes.
 | analyst | `<XX>-analyst` | `seat analyst` (or `claude --agent analyst -n <project>-analyst`) |
 | ops | `ops` | `seat ops` (or `claude --agent ops -n ops`) |
 
-`./install.sh` installs `scripts/seat-launch.mjs` into `~/.claude/scripts/` and `cos`/`seat` shims in `~/.local/bin`. Running `cos` in a repository resolves `<XX>-cos` (reusing an existing local `<XX>-cos` handoff or open Board thread on this machine if present, otherwise deriving two-letter initials from the main checkout name, or taking an explicit prefix such as `cos ap`) and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` on launch (with `--channel agent-kit/status` on both Board calls for `ops`). Pass `--no-prime` for a blank prompt or `--dry-run` to print the command without launching.
+`./install.sh` installs `scripts/seat-launch.mjs` into `~/.claude/scripts/` and `cos`/`seat` shims in `~/.local/bin`. Running `cos` in a repository resolves `<XX>-cos` (reusing an existing local `<XX>-cos` handoff or open Board thread on this machine if present, otherwise deriving two-letter initials from the main checkout name, or taking an explicit prefix such as `cos ap`) and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` on launch (with `--channel agent-kit/status` on both Board calls for `ops`). Pass `--runtime agy` (or `--agy`/`--gemini`) for an interactive Antigravity seat (`agy -i ...`) or `--runtime grok` (or `--grok`) for an interactive Grok Build seat (`grok --rules ...`), keeping the exact same role-based seat names (`<XX>-review2`, `<XX>-dev2`) and stamping `runtime=gemini|grok` on Board. Pass `--no-prime` for a blank prompt, `--no-board` to skip launcher-side Board lifecycle calls, or `--dry-run` to print the command without launching.
 
 A project may also set its default role in `.claude/settings.json`: `"agent": "cos"`, or `"analyst"` in an analysis repository.
 Then plain `claude` in that repo starts the role, and its handoff and briefing use the name `<project>-<role>` (`ops`
@@ -46,5 +46,5 @@ peers message is started with `cos`/`seat`, `-n`, or `/rename`. A second seat of
 
 ## Not seats
 
-- **Workers:** Grok Build and fx doing one work item under cos. Each gets a brief, a short `AGENTS.md`, its own worktree, and a PR through the same review.
+- **One-shot workers:** ad-hoc `fx` runs or headless scripts doing one isolated task outside the Herdr seat strip. (Interactive Antigravity `agy` and Grok Build `grok` tabs launched via `seat <role> <seat> --runtime agy|grok` ARE full Board-registered seats.)
 - **Helpers:** short-lived subagents a seat calls, such as a scout, a drafter or an implementor.

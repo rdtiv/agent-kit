@@ -50,6 +50,7 @@ const {
   extractLatestLifecycleLabelMs,
   verifyLifecycleFreshness,
   evaluateSweepCandidates,
+  normalizeRuntime,
 } = await import(pathToFileURL(BOARD_MJS).href);
 const {
   MAX_CAPABILITIES,
@@ -1030,8 +1031,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
   check("profileSlug supports @vercel/board@0.81.0 nested `/` paths (<= 128 chars) and seatFileSlug stays flat", () => {
     assert.equal(profileSlug("app-cos"), "app-cos");
     assert.equal(profileSlug("123"), "s-123");
-    assert.equal(profileSlug("jamak-fabric/cos"), "jamak-fabric/cos");
-    assert.equal(profileSlug("jamak-fabric/agy_review"), "jamak-fabric/agy_review");
+    assert.equal(profileSlug("acme-app/cos"), "acme-app/cos");
+    assert.equal(profileSlug("acme-app/agy_review"), "acme-app/agy_review");
     assert.equal(profileSlug("123/456"), "s-123/456");
     assert.equal(profileSlug("---/dev"), "seat/dev");
     const longNested = `proj/${"a".repeat(120)}_tail`;
@@ -1041,8 +1042,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       "app-cos",
       "123",
       "",
-      "jamak-fabric/cos",
-      "jamak-fabric/agy_review",
+      "acme-app/cos",
+      "acme-app/agy_review",
       "123/456",
       "---/dev",
       longNested,
@@ -1050,7 +1051,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       assert.match(profileSlug(sample), PROFILE_NAME_081, `invalid 0.81.0 profileSlug for ${sample}`);
     }
     assert.equal(seatFileSlug("app-cos"), "app-cos");
-    assert.equal(seatFileSlug("jamak-fabric/agy-review"), "jamak-fabric--agy-review");
+    assert.equal(seatFileSlug("acme-app/agy-review"), "acme-app--agy-review");
     assert.equal(seatFileSlug("../escape/dev"), "escape--dev");
     assert.equal(seatFileSlug(".foo"), "foo");
     assert.equal(seatFileSlug("."), "seat");
@@ -1361,7 +1362,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
   const regMini = JSON.parse(
     await runBoard(
       scanHome,
-      ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+      ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
       isoEnv,
     ),
   );
@@ -1929,6 +1930,180 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     });
   }
 
+  // 18e. Multi-runtime seat lifecycle (`runtime=gemini|grok`), env-var identity, `checkout --if-open`,
+  // seat-launch --runtime agy/grok end-to-end, and runtime lifecycle hooks (runs on ALL Node versions).
+  {
+    const rtHome = join(scratch, "rt-mock-home");
+    const rtRepo = join(scratch, "rt-mock-repo");
+    mkdirSync(join(rtHome, ".claude", "scripts"), { recursive: true });
+    mkdirSync(rtRepo, { recursive: true });
+    await execFileAsync("git", ["init", "-q"], { cwd: rtRepo });
+    const rtChan = "rt-mock-repo/status";
+
+    await runBoard(rtHome, ["checkin", "--channel", rtChan, "--project", "rt-mock-repo"], {
+      AGENT_KIT_SEAT: "rm-review2",
+      AGENT_KIT_ROLE: "review",
+      AGENT_KIT_RUNTIME: "agy",
+    });
+    await runBoard(rtHome, ["status", "working", "reviewing PR #5", "--project", "rt-mock-repo"], {
+      AGENT_KIT_SEAT: "rm-review2",
+      AGENT_KIT_ROLE: "review",
+      AGENT_KIT_RUNTIME: "gemini",
+    });
+    const r1 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // Switching seat to claude unsets `runtime` label.
+    await runBoard(rtHome, [
+      "checkin",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--role",
+      "review",
+      "--runtime",
+      "claude",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const r2 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // `checkout --if-open` closes once and is a no-op on repeat (no ghost off card).
+    const c1 = await runBoard(rtHome, [
+      "checkout",
+      "done",
+      "--if-open",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const c2 = await runBoard(rtHome, [
+      "checkout",
+      "done",
+      "--if-open",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const r3 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // End-to-end `seat-launch.mjs --runtime agy` with fake binary: pre-checkin -> env -> exit checkout.
+    const fakeEnvLog = join(scratch, "rt-mock-agy.env");
+    const fakeAgy = join(scratch, "rt-mock-agy.sh");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_CHECKIN_AT" "$1" > "$FAKE_ENV_LOG"
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "rm-agy2", "--runtime", "agy", "--cwd", rtRepo],
+      {
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_AGY_BIN: fakeAgy,
+          FAKE_ENV_LOG: fakeEnvLog,
+        },
+      },
+    );
+    const agyEnv = readFileSync(fakeEnvLog, "utf8");
+    const rAgy = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // Grok SessionStart (stale AGENT_KIT_CHECKIN_AT re-checks in) + SessionEnd (closes with --if-open).
+    const { stdout: grokStartOut } = await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+      {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-grok2",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+          GROK_HOOK_EVENT: "SessionStart",
+        },
+      },
+    );
+    const rGrokOpen = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-grok2",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        GROK_HOOK_EVENT: "SessionEnd",
+      },
+    });
+    const rGrokClosed = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    check("multi-runtime lifecycle, checkout --if-open, seat-launch --runtime agy, and Grok hooks work end-to-end", () => {
+      assert.equal(normalizeRuntime("agy"), "gemini");
+      assert.equal(normalizeRuntime("antigravity"), "gemini");
+      assert.equal(normalizeRuntime("gemini"), "gemini");
+      assert.equal(normalizeRuntime("grok"), "grok");
+      assert.equal(normalizeRuntime("claude"), "claude");
+      assert.equal(normalizeRuntime("claude-code"), "claude");
+      assert.equal(normalizeRuntime(""), null);
+      assert.equal(normalizeRuntime("bad runtime!"), null);
+
+      const t1 = r1.threads.find((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(t1.message.labels.runtime, "gemini");
+      assert.equal(t1.message.labels.state, "working");
+
+      const t2 = r2.threads.find((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(t2.message.labels.runtime, undefined);
+
+      assert.match(c1, /checked out/);
+      assert.match(c2, /no open thread; nothing to check out/);
+      const rmReviewThreads = r3.threads.filter((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(rmReviewThreads.length, 1);
+      assert.equal(rmReviewThreads[0].message.labels.state, "off");
+      assert.equal(rmReviewThreads[0].message.labels.closed, "true");
+
+      assert.match(agyEnv, /SEAT=rm-agy2/);
+      assert.match(agyEnv, /ROLE=review/);
+      assert.match(agyEnv, /RUNTIME=gemini/);
+      assert.match(agyEnv, /CHECKIN_AT=\d+/);
+      assert.match(agyEnv, /ARG1=-i/);
+      const agyT = rAgy.threads.find((t) => t.message.labels.seat === "rm-agy2");
+      assert.ok(agyT, "seat-launch --runtime agy must check in rm-agy2");
+      assert.equal(agyT.message.labels.runtime, "gemini");
+      assert.equal(agyT.message.labels.state, "off");
+      assert.equal(agyT.message.labels.closed, "true");
+
+      assert.equal(grokStartOut.trim(), "");
+      const grokOpenT = rGrokOpen.threads.find((t) => t.message.labels.seat === "rm-grok2");
+      assert.ok(grokOpenT, "stale AGENT_KIT_CHECKIN_AT must trigger SessionStart re-checkin");
+      assert.equal(grokOpenT.message.labels.runtime, "grok");
+      assert.equal(grokOpenT.message.labels.state, "working");
+      const grokClosedT = rGrokClosed.threads.find((t) => t.message.labels.seat === "rm-grok2");
+      assert.equal(grokClosedT.message.labels.state, "off");
+      assert.equal(grokClosedT.message.labels.closed, "true");
+    });
+  }
+
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
   const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
   if (hasNodeSqlite) {
@@ -1997,14 +2172,14 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const sqlReg1 = JSON.parse(
         await runBoard(
           sqlHomeA,
-          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
           { ...isoEnv, BOARD_URL: localUrl },
         ),
       );
       const sqlReg2 = JSON.parse(
         await runBoard(
           sqlHomeA,
-          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
           { ...isoEnv, BOARD_URL: localUrl },
         ),
       );
@@ -2024,7 +2199,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(sqlReg2.action, "updated");
         assert.equal(sqlReg2.id, sqlReg1.id);
         assert.equal(sqlMachines.machines.length, 1);
-        assert.equal(sqlMachines.machines[0].machine, "minipro");
+        assert.equal(sqlMachines.machines[0].machine, "workstation-a");
       });
 
       // 20. Handoff attId + sha256 tracking across clock skew, local edit safety, --stdout, --force.
@@ -2220,6 +2395,172 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(bySeatAfterCos["sw-cos"].message.labels.closed, "true");
         assert.equal(bySeatAfterCos["sw-fresh"].message.labels.state, "working");
         assert.equal(bySeatAfterCos["sw-reopen"].message.labels.state, "blocked");
+      });
+
+      // 23. Multi-runtime seat labels (`runtime=gemini|grok`), env-var identity, and `checkout --if-open` idempotency.
+      const rtChan = "runtime-lab/status";
+      await runBoard(sqlHomeA, ["checkin", "--channel", rtChan, "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+        AGENT_KIT_SEAT: "rl-review2",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "agy",
+      });
+      await runBoard(sqlHomeA, ["status", "working", "auditing PR #9", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+        AGENT_KIT_SEAT: "rl-review2",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "gemini",
+      });
+      const rtRead1 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      // Switching the same seat to claude unsets `runtime` so no stale gemini badge persists.
+      await runBoard(sqlHomeA, ["checkin", "--channel", rtChan, "--seat", "rl-review2", "--role", "review", "--runtime", "claude", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const rtRead2 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      // First `checkout --if-open` closes the open thread; second `checkout --if-open` is a silent no-op (no ghost card).
+      const co1 = await runBoard(sqlHomeA, ["checkout", "session closed", "--if-open", "--channel", rtChan, "--seat", "rl-review2", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const co2 = await runBoard(sqlHomeA, ["checkout", "session closed", "--if-open", "--channel", rtChan, "--seat", "rl-review2", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const rtRead3 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      check("multi-runtime env identity sets/preserves/unsets runtime label and checkout --if-open prevents duplicate off cards", () => {
+        assert.equal(normalizeRuntime("agy"), "gemini");
+        assert.equal(normalizeRuntime("antigravity"), "gemini");
+        assert.equal(normalizeRuntime("gemini"), "gemini");
+        assert.equal(normalizeRuntime("grok"), "grok");
+        assert.equal(normalizeRuntime("claude"), "claude");
+        assert.equal(normalizeRuntime("claude-code"), "claude");
+        assert.equal(normalizeRuntime(""), null);
+        assert.equal(normalizeRuntime("not a runtime!"), null);
+
+        assert.equal(rtRead1.threads.length, 1);
+        assert.equal(rtRead1.threads[0].message.labels.seat, "rl-review2");
+        assert.equal(rtRead1.threads[0].message.labels.runtime, "gemini");
+        assert.equal(rtRead1.threads[0].message.labels.state, "working");
+
+        assert.equal(rtRead2.threads.length, 1);
+        assert.equal(rtRead2.threads[0].message.labels.runtime, undefined);
+
+        assert.match(co1, /checked out/);
+        assert.match(co2, /no open thread; nothing to check out/);
+        assert.equal(rtRead3.threads.length, 1, "second checkout --if-open must not post a duplicate off thread");
+        assert.equal(rtRead3.threads[0].message.labels.state, "off");
+        assert.equal(rtRead3.threads[0].message.labels.closed, "true");
+      });
+
+      // 24. End-to-end interactive seat-launch.mjs against real SQLite Board (fake agy & fake grok):
+      // pre-launch checkin -> child receives AGENT_KIT_* env -> exit runs idempotent checkout --if-open.
+      const slBoardHome = join(scratch, "sl-board-home");
+      const slBoardRepo = join(scratch, "sl-board-repo");
+      mkdirSync(join(slBoardHome, ".claude", "scripts"), { recursive: true });
+      mkdirSync(slBoardRepo, { recursive: true });
+      await execFileAsync("git", ["init", "-q"], { cwd: slBoardRepo });
+      writeFileSync(join(slBoardHome, ".claude", "scripts", "board.mjs"), readFileSync(BOARD_MJS, "utf8"));
+      const fakeAgyEnvLog = join(scratch, "fake-agy-board.env");
+      const fakeAgyBin = join(scratch, "fake-agy-board.sh");
+      writeFileSync(
+        fakeAgyBin,
+        `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_CHECKIN_AT" "$1" > "$FAKE_ENV_LOG"
+`,
+      );
+      chmodSync(fakeAgyBin, 0o755);
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "sl-review2", "--runtime", "agy", "--cwd", slBoardRepo],
+        {
+          env: {
+            ...process.env,
+            HOME: slBoardHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_AGY_BIN: fakeAgyBin,
+            FAKE_ENV_LOG: fakeAgyEnvLog,
+          },
+        },
+      );
+      const agyEnvOut = readFileSync(fakeAgyEnvLog, "utf8");
+      const agyRead = JSON.parse(
+        await runBoard(slBoardHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      // Also verify runtime-session-start.mjs dedupe + stale re-checkin + runtime-session-end.mjs on real SQLite Board.
+      const grokHookHome = join(scratch, "grok-hook-home");
+      mkdirSync(join(grokHookHome, ".claude", "scripts"), { recursive: true });
+      const { stdout: grokStartOut } = await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+        {
+          cwd: slBoardRepo,
+          env: {
+            ...process.env,
+            HOME: grokHookHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_SEAT: "sl-dev2",
+            AGENT_KIT_ROLE: "dev",
+            AGENT_KIT_RUNTIME: "grok",
+            AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+            GROK_HOOK_EVENT: "SessionStart",
+          },
+        },
+      );
+      const grokOpenRead = JSON.parse(
+        await runBoard(grokHookHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "hooks", "runtime-session-end.mjs")],
+        {
+          cwd: slBoardRepo,
+          env: {
+            ...process.env,
+            HOME: grokHookHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_SEAT: "sl-dev2",
+            AGENT_KIT_ROLE: "dev",
+            AGENT_KIT_RUNTIME: "grok",
+            GROK_HOOK_EVENT: "SessionEnd",
+          },
+        },
+      );
+      const grokClosedRead = JSON.parse(
+        await runBoard(grokHookHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      check("seat-launch --runtime agy and Grok lifecycle hooks run full checkin/checkout lifecycle on real SQLite Board", () => {
+        assert.match(agyEnvOut, /SEAT=sl-review2/);
+        assert.match(agyEnvOut, /ROLE=review/);
+        assert.match(agyEnvOut, /RUNTIME=gemini/);
+        assert.match(agyEnvOut, /CHECKIN_AT=\d+/);
+        assert.match(agyEnvOut, /ARG1=-i/);
+        const agyThread = agyRead.threads.find((t) => t.message.labels.seat === "sl-review2");
+        assert.ok(agyThread, "expected seat-launch --runtime agy to check in sl-review2");
+        assert.equal(agyThread.message.labels.runtime, "gemini");
+        assert.equal(agyThread.message.labels.state, "off", "exit trap must check out sl-review2");
+        assert.equal(agyThread.message.labels.closed, "true");
+
+        assert.equal(grokStartOut.trim(), "", "Grok SessionStart hook is passive and must emit no stdout");
+        const grokOpen = grokOpenRead.threads.find((t) => t.message.labels.seat === "sl-dev2");
+        assert.ok(grokOpen, "stale AGENT_KIT_CHECKIN_AT must trigger SessionStart re-checkin");
+        assert.equal(grokOpen.message.labels.runtime, "grok");
+        assert.equal(grokOpen.message.labels.state, "working");
+        const grokClosed = grokClosedRead.threads.find((t) => t.message.labels.seat === "sl-dev2");
+        assert.equal(grokClosed.message.labels.state, "off");
+        assert.equal(grokClosed.message.labels.closed, "true");
       });
     } finally {
       await new Promise((r) => localHttp.close(r));
