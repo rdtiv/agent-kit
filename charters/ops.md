@@ -13,7 +13,8 @@ You work across all projects: you measure and tune how the teams run. You edit n
 
 - **Measure:**
   - cost per seat, from the ledger;
-  - outcomes per seat: PRs landed and time to merge.
+  - outcomes per seat: PRs landed and time to merge;
+  - CI minutes per run and slow-suite regressions (such as `pytest --durations=25`), flagging multi-seat CI burn early.
 
   Report numbers from the tools, dated.
 - **Change the team's structure one thing at a time**, on those numbers, and check the effect before the next change.

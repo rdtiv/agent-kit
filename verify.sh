@@ -421,7 +421,7 @@ section "board reminder hook"
 BR="$DIR/hooks/board-reminder.mjs"
 BRH="$SCRATCH/brhome"; mkdir -p "$BRH/.claude/charters"; : > "$BRH/.claude/charters/dev.md"
 TW="$SCRATCH/t-work.jsonl"; TP="$SCRATCH/t-posted.jsonl"; TC="$SCRATCH/t-checkout.jsonl"
-TM="$SCRATCH/t-mjs.jsonl"; TCHAIN_OK="$SCRATCH/t-chain-ok.jsonl"; TCHAIN_WORK="$SCRATCH/t-chain-work.jsonl"
+TM="$SCRATCH/t-mjs.jsonl"; TVB="$SCRATCH/t-vb.jsonl"; TVB_FLAG="$SCRATCH/t-vb-flag.jsonl"; TVB_TASKW="$SCRATCH/t-vb-taskw.jsonl"; TVB_TASKR="$SCRATCH/t-vb-taskr.jsonl"; TCHAIN_OK="$SCRATCH/t-chain-ok.jsonl"; TCHAIN_WORK="$SCRATCH/t-chain-work.jsonl"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' > "$TW"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
   '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py status done x"}}]}}' > "$TP"
@@ -429,6 +429,14 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","nam
   '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py checkout"}}]}}' > "$TC"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
   '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node ~/.claude/scripts/board.mjs status done x"}}]}}' > "$TM"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"vercel board post my-app/status \"done\""}}]}}' > "$TVB"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"vb --as cos post my-app/status \"done\""}}]}}' > "$TVB_FLAG"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"vercel board tasks create my-app/status \"fix\""}}]}}' > "$TVB_TASKW"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"vercel board tasks my-app/status"}}]}}' > "$TVB_TASKR"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git commit -m ok && uv run python ~/.claude/scripts/board.py status done x"}}]}}' > "$TCHAIN_OK"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"uv run python ~/.claude/scripts/board.py status working x && git commit -m later"}}]}}' > "$TCHAIN_WORK"
 br() { printf '%s' "$1" | env -u BOARD_URL -u BOARD_TOKEN -u VERCEL_AUTH_TOKEN -u BOARD_REMINDER -u AGENT_KIT_NO_BOARD HOME="$BRH" BOARD_SCOPE="test-team" node "$BR"; }
@@ -444,6 +452,14 @@ out=$(br '{"session_id":"s2b","agent_type":"dev","transcript_path":"'"$TC"'"}')
 [ -z "$out" ] && ok "board.py checkout satisfies the reminder" || bad "reminded after checkout: $out"
 out=$(br '{"session_id":"s2c","agent_type":"dev","transcript_path":"'"$TM"'"}')
 [ -z "$out" ] && ok "board.mjs status satisfies the reminder" || bad "reminded after board.mjs status: $out"
+out=$(br '{"session_id":"s2v","agent_type":"dev","transcript_path":"'"$TVB"'"}')
+[ -z "$out" ] && ok "vercel board post satisfies the reminder" || bad "reminded after vercel board post: $out"
+out=$(br '{"session_id":"s2vf","agent_type":"dev","transcript_path":"'"$TVB_FLAG"'"}')
+[ -z "$out" ] && ok "vb --as cos post satisfies the reminder" || bad "reminded after vb --as cos post: $out"
+out=$(br '{"session_id":"s2tw","agent_type":"dev","transcript_path":"'"$TVB_TASKW"'"}')
+[ -z "$out" ] && ok "vercel board tasks create satisfies the reminder" || bad "reminded after vercel board tasks create: $out"
+out=$(br '{"session_id":"s2tr","agent_type":"dev","transcript_path":"'"$TVB_TASKR"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "read-only vercel board tasks still reminds" || bad "read-only vercel board tasks suppressed reminder: $out"
 out=$(br '{"session_id":"s2d","agent_type":"dev","transcript_path":"'"$TCHAIN_OK"'"}')
 [ -z "$out" ] && ok "chained git commit && board.py status is not reminded" || bad "reminded after chained commit+post: $out"
 out=$(br '{"session_id":"s2e","agent_type":"dev","transcript_path":"'"$TCHAIN_WORK"'"}')
@@ -467,6 +483,19 @@ FT_OUT=$(cd "$FT_REPO" && HOME="$FT_HOME" uv run --no-project --quiet python "$D
 [ $rc -eq 0 ] && printf '%s' "$FT_OUT" | grep -q 'median     1,700' \
   && ok "first_turn.py handles sibling-prefix cwd without ValueError" \
   || bad "first_turn.py sibling check (rc=$rc): $FT_OUT"
+
+FL_OUT=$(uv run --no-project --quiet python -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import seat
+assert seat.seat_file_slug("app-cos") == "app-cos"
+assert seat.seat_file_slug("my-app/agy-review") == "my-app--agy-review"
+assert seat.seat_file_slug("../escape/dev") == "escape--dev"
+assert seat.seat_file_slug(".foo") == "foo"
+assert seat.seat_file_slug(".") == "seat"
+assert seat.seat_file_slug("/.foo") == "foo"
+' "$DIR/scripts" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "seat.py seat_file_slug matches board.mjs nested/dot flattening" || bad "seat_file_slug check failed: $FL_OUT"
 
 FL_OUT=$(uv run --no-project --quiet python -c '
 import sys

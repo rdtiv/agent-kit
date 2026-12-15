@@ -92,18 +92,27 @@ practice is one machine per seat. `/handoff` attaches the file to its Board post
 Checking a seat out moves its handoff to `closed/`, so the folder holds only open seats.
 
 **Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
-starts (`board.py checkin`, backed by `board.mjs` and the pinned `@vercel/board` SDK), posts
-its state there, and checks out when it is closed. Check-in automatically creates the channel
-if missing and resumes any open thread for that seat across Mini and Air. The thread's root
-post is the seat's card: each status rewrites it to the latest line and updates root labels
-only (never repeating `state=` on replies so channel filters stay accurate), while posting the
-line as a reply for history. A channel lists threads by when they started, and a reply
-doesn't move a thread, so a seat's first check-in or status on a new day closes its earlier
-card and starts a fresh one, carrying its handoff. Channel names are the repo's folder name in lowercase, with any
-character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
+starts (`board.py checkin`, backed by `board.mjs` and the pinned `@vercel/board@0.81.0` SDK),
+posts its state there, and checks out when it is closed. Check-in automatically creates the
+channel if missing and resumes any open thread for that seat across Mini and Air. Nested
+profile paths (`<repo>/<seat>`, up to 128 chars) are supported natively while local thread
+caches and handoffs stay flat (`<repo>--<seat>.md`). The thread's root post is the seat's
+card: each status rewrites it to the latest line and updates root labels only (never
+repeating `state=` on replies so channel filters stay accurate), while posting the line as a
+reply for history. A channel lists threads by when they started, and a reply doesn't move a
+thread, so a seat's first check-in or status on a new day closes its earlier card and starts
+a fresh one, carrying its handoff. Channel names are the repo's folder name in lowercase, with
+any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
 `my-app/status`), so folder names that differ only in case or punctuation share a channel:
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
 `~/.claude/settings.json` so every session reaches the right board.
+
+**CI hygiene defaults.** `charters/cos.md`, `charters/ops.md`, and `charters/review.md` carry
+default GitHub Actions guardrails for multi-seat repos: PR `concurrency` with
+`cancel-in-progress: true`, parallel test workers, `paths-ignore` for `docs/**` and
+`evidence/**` on heavy suites, lint-only checks on draft PR pushes with full runs on
+`ready_for_review` and `main`, folding sub-minute secret scans into the main job where
+practical, and flagging slow-suite or scratch-test regressions.
 
 **Three hooks.** `git-destruction-guard.mjs` (`PreToolUse`) refuses working-tree-destroying
 git outside a worktree or scratch path. `after-compaction.mjs` (`SessionStart`) points a
@@ -334,7 +343,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-196 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+201 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
@@ -360,9 +369,9 @@ a fresh generation.
   so root cards, labels, and cross-Mac seat continuity stay intact.
 - Keep state labels (`state`, `seat`, `machine`, `closed`, `handoff_att`, `handoff_at`) on
   thread root cards only — never on replies.
-- Preserve hosted Vercel CLI auth compatibility: `vercel@50.28.0 api -i` emits `HTTP 200 OK`
+- Preserve hosted Vercel CLI auth compatibility: `vercel@50.28.0+ api -i` emits `HTTP 200 OK`
   (no `/1.1` or `/2`) and requires `--scope <team>` so `teamId` is not overwritten by
   `config.currentTeam`, while binary attachment transfers stay on direct presigned `fetch`.
-- Channels cannot be deleted in `@vercel/board@0.57.0`: run automated tests via `./verify.sh`
+- Channels cannot be deleted in `@vercel/board@0.81.0`: run automated tests via `./verify.sh`
   (which executes `tests/board-sdk.test.mjs`, including real SQLite `local.db` on Node 22),
   and use `--channel agent-kit-test` for any live smoke test.

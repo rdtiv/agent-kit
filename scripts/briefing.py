@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import HOME, WINDOW, alive, find_transcripts, read_transcript, window_for  # noqa: E402
-from seat import HANDOFFS, live_sessions, project_name, seat_name, session_record  # noqa: E402
+from seat import HANDOFFS, live_sessions, project_name, seat_file_slug, seat_name, session_record  # noqa: E402
 
 FULL = 90.0  # percent of the window at which a seat should already have been cleared
 KEEP = 100  # readings kept in the record
@@ -78,7 +78,7 @@ def seats(project: str) -> list[dict]:
         t = read_transcript(main_t) if main_t else {"context": 0, "turns": 0, "compactions": 0, "model": None, "last": None}
         others = [o for o in everyone if o.get("sessionId") != s.get("sessionId")]
         name = seat_name(s, project, others) or s.get("name") or s["sessionId"][:8]
-        handoff = HANDOFFS / project / f"{name}.md"
+        handoff = HANDOFFS / project / f"{seat_file_slug(name)}.md"
         rows.append({
             "id": s["sessionId"], "name": name, "status": s.get("status"),
             "model": (t["model"] or "-").replace("claude-", ""),
@@ -137,7 +137,7 @@ def main() -> None:
     if not seat:
         print("error: this session has no seat name (no -n, no seat role, or an older live seat holds the role's name). Run /rename <seat> first.", file=sys.stderr)
         raise SystemExit(1)
-    record = HANDOFFS / project / "briefings" / f"{seat}.json"
+    record = HANDOFFS / project / "briefings" / f"{seat_file_slug(seat)}.json"
     readings = json.loads(record.read_text())["readings"] if record.exists() else []
     now = datetime.now().astimezone()
     rows = seats(project)

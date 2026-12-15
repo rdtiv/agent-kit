@@ -13,8 +13,10 @@ to him as a question.
    merged since, and what is open. If it says the session has no name, stop and ask the
    owner to run `/rename <seat>`.
 
-2. Read the repo's Board channel: `vercel board read <repo>/`. Each seat's card (its
-   thread's first post) shows its latest line, state and time; use those lines first. Then ask, all in one step,
+2. Read the repo's Board channel: `uv run python ~/.claude/scripts/board.py read --channel <repo>/status`
+   (or `vercel board read <repo>/status` — always pass the full `<repo>/status` channel, not
+   `<repo>/`). Each seat's card (its thread's first post) shows its latest line, state and
+   time; use those lines first. Then ask, all in one step,
    only the seats marked `yes` in the `ask` column whose thread has not moved since the
    covering time. Send each this message, with the covering time filled in:
 
