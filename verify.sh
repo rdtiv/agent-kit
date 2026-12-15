@@ -1242,8 +1242,10 @@ node -e '
   && ok "runtime-session-start.mjs injects Antigravity seat context and is silent when unset" \
   || bad "runtime-session-start.mjs output wrong: $AGY_HOOK_OUT / $UNSET_HOOK_OUT"
 
-# 5. board-reminder.mjs is silent when GROK_HOOK_EVENT is set (Grok scans .claude/settings.json).
-GROK_REM_OUT=$(printf '{"cwd":"%s"}' "$SL_REPO" | env HOME="$SL_HOME2" GROK_HOOK_EVENT="Stop" BOARD_URL="http://127.0.0.1:1" node "$DIR/hooks/board-reminder.mjs")
+# 5. board-reminder.mjs is silent when GROK_HOOK_EVENT is set (even with a valid Claude payload).
+mkdir -p "$SL_HOME2/.claude/sessions"
+printf '{"pid":%s,"sessionId":"sess-grok-guard","cwd":"%s","name":"ap-dev"}\n' "$$" "$SL_REPO" > "$SL_HOME2/.claude/sessions/$$.json"
+GROK_REM_OUT=$(printf '{"session_id":"sess-grok-guard","cwd":"%s"}' "$SL_REPO" | env HOME="$SL_HOME2" GROK_HOOK_EVENT="Stop" BOARD_URL="http://127.0.0.1:1" node "$DIR/hooks/board-reminder.mjs")
 [ -z "$GROK_REM_OUT" ] \
   && ok "board-reminder.mjs stays silent when invoked under Grok Build" \
   || bad "board-reminder.mjs emitted output under GROK_HOOK_EVENT: $GROK_REM_OUT"
@@ -1268,26 +1270,49 @@ node -e '
   const path = require("node:path");
   const home = process.argv[1];
   const gem = JSON.parse(fs.readFileSync(path.join(home, ".gemini/config/hooks.json"), "utf8"));
-  if (!gem["operator-custom"] || !gem["agent-kit"]?.SessionStart?.length) process.exit(1);
+  const gemStart = gem["agent-kit"]?.SessionStart?.[0];
+  if (!gem["operator-custom"] || gemStart?.type !== "command" || !gemStart?.command?.includes("runtime-session-start.mjs") || gemStart.hooks) process.exit(1);
   const grok = JSON.parse(fs.readFileSync(path.join(home, ".grok/hooks/agent-kit.json"), "utf8"));
   if (!grok.hooks?.SessionStart?.length || !grok.hooks?.SessionEnd?.length) process.exit(1);
   if (!fs.existsSync(path.join(home, ".grok/hooks/operator-custom.json"))) process.exit(1);
-  if (!fs.existsSync(path.join(home, ".gemini/config/rules/agent-kit-board.md"))) process.exit(1);
+  const gemRule = fs.readFileSync(path.join(home, ".gemini/config/rules/agent-kit-board.md"), "utf8");
+  if (!gemRule.startsWith("---\ntrigger: always_on\n")) process.exit(1);
   if (!fs.existsSync(path.join(home, ".grok/rules/agent-kit-board.md"))) process.exit(1);
 ' "$RT_HOME" \
   && ok "install.sh merges Antigravity/Grok hooks non-destructively and installs global rules idempotently" \
   || bad "runtime hook/rule installation failed in $RT_HOME"
 
-# 7. merge-runtime-hooks.mjs refuses to clobber malformed JSON or symlinks.
+# 7. merge-runtime-hooks.mjs refuses to clobber malformed JSON, symlinks, or symlinked parents.
 BAD_RT_HOME="$SCRATCH/bad-rt-home"
 mkdir -p "$BAD_RT_HOME/.gemini/config" "$BAD_RT_HOME/.grok/hooks"
 printf '{broken json' > "$BAD_RT_HOME/.gemini/config/hooks.json"
-ln -s /tmp/nope "$BAD_RT_HOME/.grok/hooks/agent-kit.json"
+printf '{broken grok' > "$BAD_RT_HOME/.grok/hooks/agent-kit.json"
 HOME="$BAD_RT_HOME" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+BAD_RT_HOME2="$SCRATCH/bad-rt-home2"
+mkdir -p "$BAD_RT_HOME2/.gemini" "$BAD_RT_HOME2/.grok/hooks"
+ln -s /tmp "$BAD_RT_HOME2/.gemini/config"
+ln -s /tmp/nope "$BAD_RT_HOME2/.grok/hooks/agent-kit.json"
+HOME="$BAD_RT_HOME2" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
 [ "$(cat "$BAD_RT_HOME/.gemini/config/hooks.json")" = "{broken json" ] \
-  && [ -L "$BAD_RT_HOME/.grok/hooks/agent-kit.json" ] \
-  && ok "merge-runtime-hooks.mjs leaves malformed JSON and symlinks untouched" \
+  && [ "$(cat "$BAD_RT_HOME/.grok/hooks/agent-kit.json")" = "{broken grok" ] \
+  && [ -L "$BAD_RT_HOME2/.grok/hooks/agent-kit.json" ] \
+  && ok "merge-runtime-hooks.mjs leaves malformed JSON, symlinks, and symlinked parents untouched" \
   || bad "merge-runtime-hooks.mjs modified malformed JSON or symlink"
+
+# 8. seat-launch.mjs rejects headless flags for non-Claude runtimes and propagates --no-board.
+if node "$DIR/scripts/seat-launch.mjs" review --agy --cwd "$SL_REPO" --dry-run -- -p "headless" >/dev/null 2>&1; then
+  bad "seat-launch.mjs allowed headless -p flag on Antigravity"
+elif node "$DIR/scripts/seat-launch.mjs" dev --grok --cwd "$SL_REPO" --dry-run -- --single >/dev/null 2>&1; then
+  bad "seat-launch.mjs allowed headless --single flag on Grok"
+else
+  NOBOARD_JSON=$(HOME="$SL_HOME2" node "$DIR/scripts/seat-launch.mjs" review --agy --no-board --cwd "$SL_REPO" --dry-run --json)
+  node -e '
+    const p = JSON.parse(process.argv[1]);
+    if (!p.noBoard || p.env.AGENT_KIT_NO_BOARD !== "1" || p.prime.includes("fetch-handoff")) process.exit(1);
+  ' "$NOBOARD_JSON" \
+    && ok "seat-launch.mjs blocks headless non-Claude flags and propagates --no-board" \
+    || bad "seat-launch.mjs --no-board plan wrong: $NOBOARD_JSON"
+fi
 
 # ---------------------------------------------------------------------------
 printf '\n'

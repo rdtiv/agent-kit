@@ -123,13 +123,31 @@ install_rule_file() {
   local src="$1"
   local dest="$2"
   local label="$3"
-  mkdir -p "$(dirname "$dest")"
+  local parent cur rel part
+  parent="$(dirname "$dest")"
+  # Refuse to follow symlinked parent directories under $HOME.
+  case "$parent" in
+    "$HOME"/*)
+      rel="${parent#"$HOME"/}"
+      cur="$HOME"
+      IFS='/' read -r -a parts <<< "$rel"
+      for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur="$cur/$part"
+        if [ -L "$cur" ] || { [ -e "$cur" ] && [ ! -d "$cur" ]; }; then
+          echo "  ! $label parent ($cur) is a symlink or non-directory — left untouched."
+          return 0
+        fi
+      done
+      ;;
+  esac
+  mkdir -p "$parent"
   if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
     echo "  ! $label is a symlink or non-regular file — left untouched."
     return 0
   fi
   local tmp
-  tmp="$(mktemp "$(dirname "$dest")/.agent-kit-rule.XXXXXX")"
+  tmp="$(mktemp "$parent/.agent-kit-rule.XXXXXX")"
   cp "$src" "$tmp"
   mv -f "$tmp" "$dest"
   echo "rule written to $label"

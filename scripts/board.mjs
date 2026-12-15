@@ -1181,6 +1181,8 @@ function parseArgs(rawArgv) {
     project: null,
     role: null,
     runtime: null,
+    launchId: null,
+    expectLaunch: null,
     ifOpen: false,
     attach: null,
     id: null,
@@ -1232,6 +1234,10 @@ function parseArgs(rawArgv) {
       opts.role = rawArgv[++i];
     } else if (a === "--runtime" && i + 1 < rawArgv.length) {
       opts.runtime = rawArgv[++i];
+    } else if (a === "--launch-id" && i + 1 < rawArgv.length) {
+      opts.launchId = rawArgv[++i];
+    } else if (a === "--expect-launch" && i + 1 < rawArgv.length) {
+      opts.expectLaunch = rawArgv[++i];
     } else if (a === "--attach" && i + 1 < rawArgv.length) {
       opts.attach = rawArgv[++i];
     } else if (a === "--id" && i + 1 < rawArgv.length) {
@@ -1279,37 +1285,54 @@ function parseArgs(rawArgv) {
   return { args, opts };
 }
 
+const VALID_LAUNCH_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function sanitizeLaunchId(raw) {
+  const s = String(raw || "").trim();
+  return VALID_LAUNCH_ID.test(s) ? s : null;
+}
+
 async function cmdCheckin(ctx) {
-  const { channel, seat, role, runtime, machine, tf, dry } = ctx;
+  const { opts, channel, seat, role, runtime, machine, tf, dry } = ctx;
   const me = { role, machine };
   const stamp = formatClock();
   const profile = profileSlug(seat);
   const text = cardText(seat, "working", "checked in", me);
   const runtimeLabel = runtime && runtime !== "claude" ? runtime : null;
+  const launchId = sanitizeLaunchId(opts.launchId);
   const baseLabels = {
     state: "working",
     seat,
     machine,
     ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+    ...(launchId ? { launch_id: launchId } : {}),
   };
 
   if (dry) {
     console.log(`would lookup open thread in ${channel} for seat=${seat}`);
     console.log("would post a fresh card instead if the open one started on an earlier day");
     console.log(
-      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
+      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}${launchId ? `,launch_id=${launchId}` : ""}`,
     );
     console.log(`would read ${channel} --limit 8`);
     return;
   }
 
+  const emitJson = (payload) => {
+    if (opts.json) console.log(JSON.stringify(payload));
+  };
+
   const b = await openBoard();
-  if (!b) return;
+  if (!b) {
+    emitJson({ ok: false, error: "board not configured" });
+    return;
+  }
   const client = b.as(profile);
 
   const lookup = await findOpenSeatThreads(b, channel, seat);
   if (!lookup.ok) {
-    console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
+    if (opts.json) emitJson({ ok: false, error: `could not check open threads: ${errMsg(lookup.error)}` });
+    else console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
     return;
   }
   const today = lookup.threads.filter((t) => !startedBeforeToday(t.message));
@@ -1318,6 +1341,7 @@ async function cmdCheckin(ctx) {
   // today, the seat moves to a fresh card so it shows where new threads do.
   let openThreads = today.length > 0 ? [...today, ...earlier] : [];
   let threadId = null;
+  let action = "created";
   let scan = null;
   if (openThreads.length === 0 && earlier.length > 0) {
     scan = await scanEarlierCards(b, earlier, seat);
@@ -1331,6 +1355,7 @@ async function cmdCheckin(ctx) {
         labels: baseLabels,
       });
       threadId = msg?.id || null;
+      action = "rolled_over";
       if (threadId) {
         writeThreadFile(tf, {
           channel,
@@ -1340,11 +1365,13 @@ async function cmdCheckin(ctx) {
           machine,
           state: "working",
           ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(launchId ? { launchId } : {}),
         });
       }
-      console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
+      if (!opts.json) console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
     } catch (err) {
-      console.log(`board: check-in failed: ${errMsg(err)}`);
+      if (opts.json) emitJson({ ok: false, error: errMsg(err) });
+      else console.log(`board: check-in failed: ${errMsg(err)}`);
       return;
     }
   } else if (openThreads.length > 0) {
@@ -1352,6 +1379,7 @@ async function cmdCheckin(ctx) {
     const primaryThread = openThreads[0];
     const primary = primaryThread.message;
     threadId = primary.id;
+    action = "resumed";
     const prevLabels = primary.labels || {};
     const labelSet = {};
     const labelUnset = [];
@@ -1361,6 +1389,11 @@ async function cmdCheckin(ctx) {
       labelSet.runtime = runtimeLabel;
     } else if (runtime === "claude" && prevLabels.runtime) {
       labelUnset.push("runtime");
+    }
+    if (launchId && prevLabels.launch_id !== launchId) {
+      labelSet.launch_id = launchId;
+    } else if (!launchId && runtime === "claude" && prevLabels.launch_id) {
+      labelUnset.push("launch_id");
     }
 
     // Preserve any newer handoff from duplicate open threads BEFORE superseding them.
@@ -1373,7 +1406,7 @@ async function cmdCheckin(ctx) {
       ]);
       if (primaryScan.incomplete || dupScan.incomplete) {
         canCloseDups = false;
-        console.log("board: could not inspect all open threads for handoffs; leaving duplicates open");
+        if (!opts.json) console.log("board: could not inspect all open threads for handoffs; leaving duplicates open");
       } else {
         const primaryHandoff = primaryScan.best;
         const dupHandoff = dupScan.best;
@@ -1396,7 +1429,7 @@ async function cmdCheckin(ctx) {
       } catch (err) {
         labelOk = false;
         canCloseDups = false;
-        console.log(`board: resumed with warning: ${errMsg(err)}`);
+        if (!opts.json) console.log(`board: resumed with warning: ${errMsg(err)}`);
       }
     }
 
@@ -1415,12 +1448,13 @@ async function cmdCheckin(ctx) {
     }
     const results = await Promise.allSettled(ops);
     const failed = results.find((r) => r.status === "rejected");
-    if (failed) {
+    if (failed && !opts.json) {
       console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
     }
     const recordedState = labelOk ? "working" : prevLabels.state || "working";
     const recordedRuntime =
       runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
+    const recordedLaunchId = labelOk ? launchId : prevLabels.launch_id || null;
     writeThreadFile(tf, {
       channel,
       thread: threadId,
@@ -1429,7 +1463,21 @@ async function cmdCheckin(ctx) {
       machine,
       state: recordedState,
       ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
+      ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
     });
+    if (opts.json) {
+      emitJson({
+        ok: labelOk,
+        seat,
+        channel,
+        thread: threadId,
+        threadFile: tf,
+        action,
+        ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
+        ...(labelOk ? {} : { error: "could not update primary labels" }),
+      });
+      return;
+    }
     console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
   } else {
     try {
@@ -1447,15 +1495,30 @@ async function cmdCheckin(ctx) {
           machine,
           state: "working",
           ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(launchId ? { launchId } : {}),
         });
-      } else {
+      } else if (!opts.json) {
         console.log("board: the check-in posted, but its id was missing; status posts will start new threads");
       }
-      console.log(`board: ${seat} checked in on ${channel}`);
+      if (!opts.json) console.log(`board: ${seat} checked in on ${channel}`);
     } catch (err) {
-      console.log(`board: check-in failed: ${errMsg(err)}`);
+      if (opts.json) emitJson({ ok: false, error: errMsg(err) });
+      else console.log(`board: check-in failed: ${errMsg(err)}`);
       return;
     }
+  }
+
+  if (opts.json) {
+    emitJson({
+      ok: Boolean(threadId),
+      seat,
+      channel,
+      thread: threadId,
+      threadFile: tf,
+      action,
+      ...(launchId ? { launchId } : {}),
+    });
+    return;
   }
 
   await printRecentThreads(b, channel, 8);
@@ -1806,30 +1869,43 @@ async function cmdCheckout(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
+  const expectLaunch = sanitizeLaunchId(opts.expectLaunch);
   let extraOpen = [];
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
-    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
-    if (liveMatch) {
-      extraOpen = lookup.threads.filter((t) => t.message.id !== threadId);
-    } else if (lookup.threads.length > 0) {
-      threadId = lookup.threads[0].message.id;
-      extraOpen = lookup.threads.slice(1);
-    } else if (threadId) {
-      // Locally cached thread was already closed on another Mac.
-      try {
-        unlinkSync(tf);
-      } catch {
-        // already absent
+    if (expectLaunch) {
+      const owned = lookup.threads.filter((t) => (t.message.labels?.launch_id || "") === expectLaunch);
+      if (owned.length === 0) {
+        console.log(
+          `board: ${seat} has no open thread owned by launch ${expectLaunch}; skipping checkout`,
+        );
+        return;
       }
-      archiveLocalHandoff(project, seat);
-      console.log(`board: ${seat} already checked out`);
-      return;
-    } else if (opts.ifOpen) {
-      console.log(`board: ${seat} has no open thread; nothing to check out`);
-      return;
+      threadId = owned[0].message.id;
+      extraOpen = owned.slice(1);
     } else {
-      threadId = null;
+      const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+      if (liveMatch) {
+        extraOpen = lookup.threads.filter((t) => t.message.id !== threadId);
+      } else if (lookup.threads.length > 0) {
+        threadId = lookup.threads[0].message.id;
+        extraOpen = lookup.threads.slice(1);
+      } else if (threadId) {
+        // Locally cached thread was already closed on another Mac.
+        try {
+          unlinkSync(tf);
+        } catch {
+          // already absent
+        }
+        archiveLocalHandoff(project, seat);
+        console.log(`board: ${seat} already checked out`);
+        return;
+      } else if (opts.ifOpen) {
+        console.log(`board: ${seat} has no open thread; nothing to check out`);
+        return;
+      } else {
+        threadId = null;
+      }
     }
   } else {
     console.log(`board: check-out skipped (could not verify open threads: ${errMsg(lookup.error)})`);

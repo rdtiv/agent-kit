@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import {
@@ -2101,6 +2101,273 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
       const grokClosedT = rGrokClosed.threads.find((t) => t.message.labels.seat === "rm-grok2");
       assert.equal(grokClosedT.message.labels.state, "off");
       assert.equal(grokClosedT.message.labels.closed, "true");
+    });
+
+    // 18b. Hardening regressions: fake grok launch, missing binary preflight, launch-id ownership,
+    // subagent SessionEnd ignore, quick /new reopen within 30s, board.py Claude runtime clear,
+    // and non-blocking board-reminder.mjs under GROK_HOOK_EVENT.
+    const fakeGrokLog = join(scratch, "rt-mock-grok.env");
+    const fakeGrok = join(scratch, "rt-mock-grok.sh");
+    writeFileSync(
+      fakeGrok,
+      `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_LAUNCH_ID" "$AGENT_KIT_THREAD_FILE" "$1" > "$FAKE_GROK_LOG"
+`,
+    );
+    chmodSync(fakeGrok, 0o755);
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "dev", "rm-grok-e2e", "--runtime", "grok", "--cwd", rtRepo],
+      {
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_GROK_BIN: fakeGrok,
+          FAKE_GROK_LOG: fakeGrokLog,
+        },
+      },
+    );
+    const grokE2eEnv = readFileSync(fakeGrokLog, "utf8");
+    const rGrokE2e = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Missing binary must fail BEFORE pre-launch checkin (zero ghost thread).
+    let missingBinExit = 0;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "rm-ghost", "--runtime", "agy", "--cwd", rtRepo],
+        {
+          env: {
+            ...process.env,
+            HOME: rtHome,
+            BOARD_URL: boardUrl,
+            BOARD_TOKEN: "test-token",
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_AGY_BIN: "/no/such/agy-binary-anywhere",
+          },
+        },
+      );
+    } catch (err) {
+      missingBinExit = err.code ?? 1;
+    }
+    const rGhost = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Stale pane exit with old launch_id must NOT close newer launch's thread or archive handoff.
+    const handoffDir = join(rtHome, "dev", "handoffs", "rt-mock-repo");
+    mkdirSync(handoffDir, { recursive: true });
+    const handoffPath = join(handoffDir, "rm-relaunch.md");
+    writeFileSync(handoffPath, "# Active handoff for relaunch B\n");
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-relaunch",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA111",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-relaunch",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchB222",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const staleCheckoutOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat",
+      "rm-relaunch",
+      "--expect-launch",
+      "launchA111",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const rRelaunch = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+    const handoffSurvivedStaleExit = existsSync(handoffPath);
+
+    // Grok subagent SessionEnd must NOT close parent seat's open thread.
+    const subagentEndRes = await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-relaunch",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_LAUNCH_ID: "launchB222",
+          GROK_HOOK_EVENT: "SessionEnd",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.on("error", rejectPromise);
+      child.on("exit", (code) => resolvePromise(code));
+      child.stdin.end(JSON.stringify({ subagentType: "explore", reason: "shutdown" }));
+    });
+    const rAfterSubagent = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Quick /new within 30s: SessionEnd deletes threadFile, then SessionStart reopens seat!
+    const quickThreadFile = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-relaunch.json");
+    assert.ok(existsSync(quickThreadFile), "precondition: threadFile exists before /new");
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchB222",
+        GROK_HOOK_EVENT: "SessionEnd",
+      },
+    });
+    const threadFileGoneAfterEnd = !existsSync(quickThreadFile);
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchB222",
+        AGENT_KIT_CHECKIN_AT: String(Date.now()),
+        AGENT_KIT_THREAD_FILE: quickThreadFile,
+        GROK_HOOK_EVENT: "SessionStart",
+      },
+    });
+    const rAfterQuickNew = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Real board.py Claude checkin (no --runtime flag, Claude session file on disk) clears stale runtime=gemini.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-claude-swap",
+      "--role",
+      "review",
+      "--runtime",
+      "gemini",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const sessionsDir = join(rtHome, ".claude", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(
+      join(sessionsDir, `${process.pid}.json`),
+      JSON.stringify({
+        pid: process.pid,
+        cwd: rtRepo,
+        name: "rm-claude-swap",
+        nameSource: "user",
+        sessionId: "sess-claude-swap",
+      }),
+    );
+    await execFileAsync("python3", [join(REPO_DIR, "scripts", "board.py"), "checkin"], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+      },
+    });
+    const rAfterClaudeSwap = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // board-reminder.mjs under GROK_HOOK_EVENT exits immediately even with an open stdin pipe.
+    const reminderTimingMs = await new Promise((resolvePromise, rejectPromise) => {
+      const startedAt = Date.now();
+      const child = spawn(process.execPath, [join(REPO_DIR, "hooks", "board-reminder.mjs")], {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          GROK_HOOK_EVENT: "Stop",
+          BOARD_URL: "http://127.0.0.1:1",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectPromise(new Error("board-reminder.mjs hung waiting on open stdin under GROK_HOOK_EVENT"));
+      }, 3000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) rejectPromise(new Error(`unexpected exit ${code}`));
+        else resolvePromise(Date.now() - startedAt);
+      });
+      // Intentionally leave child.stdin open!
+    });
+
+    check("multi-runtime hardening: grok launcher, missing-bin preflight, launch-id ownership, subagent ignore, quick /new, Claude runtime clear, non-blocking Grok reminder", () => {
+      assert.match(grokE2eEnv, /SEAT=rm-grok-e2e/);
+      assert.match(grokE2eEnv, /ROLE=dev/);
+      assert.match(grokE2eEnv, /RUNTIME=grok/);
+      assert.match(grokE2eEnv, /LAUNCH_ID=[a-f0-9]{12}/);
+      assert.match(grokE2eEnv, /ARG1=--rules/);
+      const grokE2eT = rGrokE2e.threads.find((t) => t.message.labels.seat === "rm-grok-e2e");
+      assert.ok(grokE2eT, "seat-launch --runtime grok must check in rm-grok-e2e");
+      assert.equal(grokE2eT.message.labels.runtime, "grok");
+      assert.equal(grokE2eT.message.labels.state, "off");
+      assert.equal(grokE2eT.message.labels.closed, "true");
+
+      assert.equal(missingBinExit, 1, "missing runtime binary must exit 1");
+      assert.equal(
+        rGhost.threads.some((t) => t.message.labels.seat === "rm-ghost"),
+        false,
+        "missing runtime binary must not leave a ghost Board thread",
+      );
+
+      assert.match(staleCheckoutOut, /no open thread owned by launch launchA111; skipping checkout/);
+      const relaunchT = rRelaunch.threads.find((t) => t.message.labels.seat === "rm-relaunch");
+      assert.equal(relaunchT.message.labels.state, "working");
+      assert.equal(relaunchT.message.labels.launch_id, "launchB222");
+      assert.equal(handoffSurvivedStaleExit, true, "stale launch exit must not archive active relaunch handoff");
+
+      assert.equal(subagentEndRes, 0);
+      const afterSubT = rAfterSubagent.threads.find((t) => t.message.labels.seat === "rm-relaunch");
+      assert.equal(afterSubT.message.labels.state, "working", "subagent SessionEnd must leave parent seat open");
+
+      assert.equal(threadFileGoneAfterEnd, true, "SessionEnd must remove local thread file");
+      const afterQuickNewOpen = rAfterQuickNew.threads.find(
+        (t) =>
+          t.message.labels.seat === "rm-relaunch" &&
+          t.message.labels.state === "working" &&
+          t.message.labels.closed !== "true",
+      );
+      assert.ok(afterQuickNewOpen, "quick /new within 30s must reopen seat with an active working thread");
+      assert.equal(afterQuickNewOpen.message.labels.launch_id, "launchB222");
+      assert.ok(existsSync(quickThreadFile), "quick /new SessionStart must recreate threadFile");
+
+      const swappedT = rAfterClaudeSwap.threads.find((t) => t.message.labels.seat === "rm-claude-swap");
+      assert.ok(swappedT, "board.py Claude checkin must resume rm-claude-swap");
+      assert.equal(swappedT.message.labels.runtime, undefined, "real board.py Claude checkin must clear stale runtime=gemini");
+
+      assert.ok(reminderTimingMs < 2500, `board-reminder.mjs returned quickly (${reminderTimingMs}ms)`);
     });
   }
 

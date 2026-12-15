@@ -54,7 +54,10 @@ def session_record() -> dict | None:
             return None
         if not out or out == "0":
             return None
-        pid = int(out)
+        try:
+            pid = int(out)
+        except ValueError:
+            return None
     return None
 
 
@@ -71,10 +74,13 @@ def project_name(cwd: str) -> str:
     while not path.exists() and path != path.parent:
         path = path.parent
     cwd = str(path)
-    r = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True,
-    )
+    try:
+        r = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True,
+        )
+    except OSError:
+        return Path(cwd).name
     if r.returncode == 0 and r.stdout.strip():
         common = Path(r.stdout.strip())
         return (common.parent if common.name == ".git" else common).name

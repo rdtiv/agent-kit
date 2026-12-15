@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from seat import project_name, role_of, seat_name, session_record  # noqa: E402
+from seat import normalize_runtime, project_name, role_of, seat_name, session_record  # noqa: E402
 
 COMMANDS = {
     "checkin",
@@ -49,6 +49,8 @@ VALUE_FLAGS = {
     "--project",
     "--role",
     "--runtime",
+    "--launch-id",
+    "--expect-launch",
     "--attach",
     "--id",
     "--limit",
@@ -69,7 +71,8 @@ VALUE_FLAGS = {
 
 
 def has_flag(argv: list[str], flag: str) -> bool:
-    return flag in argv
+    prefix = f"{flag}="
+    return any(a == flag or a.startswith(prefix) for a in argv)
 
 
 def flag_value(argv: list[str], flag: str) -> str | None:
@@ -138,8 +141,10 @@ def main() -> None:
     if sub not in {"register-machine", "machines", "sweep"}:
         env_seat = os.environ.get("AGENT_KIT_SEAT", "").strip()
         env_role = os.environ.get("AGENT_KIT_ROLE", "").strip()
-        env_runtime = os.environ.get("AGENT_KIT_RUNTIME", "").strip()
-        non_claude_env = bool(env_seat) and env_runtime.lower() not in ("", "claude")
+        flag_runtime = normalize_runtime(flag_value(argv, "--runtime"))
+        env_runtime = normalize_runtime(os.environ.get("AGENT_KIT_RUNTIME"))
+        effective_runtime = flag_runtime or env_runtime
+        non_claude_env = bool(env_seat) and effective_runtime not in (None, "claude")
 
         rec = {} if non_claude_env else (session_record() or {})
         cwd = rec.get("cwd") or os.getcwd()
@@ -150,8 +155,11 @@ def main() -> None:
         if not has_flag(argv, "--role"):
             role = (env_role if non_claude_env else (role_of(rec) or env_role)) or "session"
             extra.extend(["--role", role])
-        if not has_flag(argv, "--runtime") and env_runtime:
-            extra.extend(["--runtime", env_runtime])
+        if not has_flag(argv, "--runtime"):
+            if env_runtime:
+                extra.extend(["--runtime", env_runtime])
+            elif rec:
+                extra.extend(["--runtime", "claude"])
         if sub not in NON_SEAT_COMMANDS and not has_flag(argv, "--seat"):
             seat = env_seat if non_claude_env else ((seat_name(rec, project) if rec else None) or env_seat or None)
             if seat:
