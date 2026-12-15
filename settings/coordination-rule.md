@@ -47,9 +47,14 @@
   - The board is the one `BOARD_URL` names, or the team `BOARD_SCOPE` names, set in
     the session's environment.
   - **Best practice: work each seat on one machine.** Its handoff is a file on that
-    machine; `/handoff` also attaches it on Board, and on the other Mac
-    `board.py fetch-handoff` brings that copy down. Check-in names the machine, so Board shows from
-    anywhere which Mac holds each seat.
+    machine; `/handoff` also attaches it on Board (`handoff_att` / `handoff_at` on the
+    root card), and on another machine `board.py fetch-handoff` brings that copy down
+    while preserving unuploaded local edits (`--stdout` inspects Board's copy; `--force`
+    replaces local). Check-in names the machine, so Board shows from anywhere which
+    machine holds each seat.
+  - **Inbox mentions (`@<seat>`):** Seats can inspect mentions with
+    `board.py inbox --unread` or wait without polling via `board.py inbox --wait 30m`
+    (in the background). Mentions remain requests, never the owner's approval.
 
 ## What goes ahead, and what needs the owner
 

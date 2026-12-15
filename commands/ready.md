@@ -11,8 +11,11 @@ handoff for you. You know nothing of its work except what that file says.
 
 2. Read the handoff at that path, all of it. If you did not already run
    `uv run python ~/.claude/scripts/board.py fetch-handoff` on startup, run it first so a
-   newer handoff from the other Mac is fetched (keeping the older local copy as `.md.prev`).
-   If there is still none, say so, say where you looked, and stop.
+   newer handoff from another machine is fetched into that local cache (keeping the older
+   local copy as `.md.prev`, and preserving unuploaded local edits). Use
+   `board.py fetch-handoff --stdout` to inspect Board's copy without touching disk, or
+   `--force` to replace the local file with Board's latest attachment. If there is still
+   no handoff, say so, say where you looked, and stop.
 
 3. Do what its "Start here" section says, in order. Read the files it names.
 

@@ -406,6 +406,18 @@ ln -sf "$(command -v python3)" "$NO_PS_BIN/python3"
 BO=$(cd "$SCRATCH" && HOME="$SNH" PATH="$NO_PS_BIN" AGENT_KIT_SKIP_CLI_PROBE=1 python3 "$DIR/scripts/board.py" machines --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'would read machines from fleet/machines' \
   && ok "board.py machines works without Unix ps or git on PATH" || bad "board.py without ps/git: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" fetch-handoff --seat app-cos --stdout --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'to stdout' \
+  && ok "board.py fetch-handoff --stdout dry-run passes flag cleanly" || bad "fetch-handoff --stdout dry run: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" fetch-handoff --seat app-cos --force --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'force-download' \
+  && ok "board.py fetch-handoff --force dry-run passes flag cleanly" || bad "fetch-handoff --force dry run: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" inbox --seat app-cos --unread --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would read unread inbox --as app-cos' \
+  && ok "board.py inbox --unread dry-run targets seat profile" || bad "inbox --unread dry run: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" inbox --seat app-cos --wait 30m --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would wait 30m on inbox --as app-cos' \
+  && ok "board.py inbox --wait dry-run passes duration" || bad "inbox --wait dry run: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
@@ -433,7 +445,7 @@ fi
 
 section "board reminder hook"
 BR="$DIR/hooks/board-reminder.mjs"
-BRH="$SCRATCH/brhome"; mkdir -p "$BRH/.claude/charters"; : > "$BRH/.claude/charters/dev.md"
+BRH="$SCRATCH/brhome"; mkdir -p "$BRH/.claude/charters"; : > "$BRH/.claude/charters/dev.md"; : > "$BRH/.claude/charters/cos.md"
 TW="$SCRATCH/t-work.jsonl"; TP="$SCRATCH/t-posted.jsonl"; TC="$SCRATCH/t-checkout.jsonl"
 TM="$SCRATCH/t-mjs.jsonl"; TVB="$SCRATCH/t-vb.jsonl"; TVB_FLAG="$SCRATCH/t-vb-flag.jsonl"; TVB_TASKW="$SCRATCH/t-vb-taskw.jsonl"; TVB_TASKR="$SCRATCH/t-vb-taskr.jsonl"; TCHAIN_OK="$SCRATCH/t-chain-ok.jsonl"; TCHAIN_WORK="$SCRATCH/t-chain-work.jsonl"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a"}}]}}' > "$TW"
@@ -484,6 +496,25 @@ out=$(br '{"session_id":"s4","transcript_path":"'"$TW"'"}')
 [ -z "$out" ] && ok "a session that is not a seat is never reminded" || bad "a plain session was reminded: $out"
 out=$(printf 'not json' | HOME="$BRH" node "$BR"); rc=$?
 [ $rc -eq 0 ] && [ -z "$out" ] && ok "the reminder fails open" || bad "board-reminder on bad input: rc=$rc"
+TCOS_HERDR="$SCRATCH/t-cos-herdr.jsonl"; TCOS_MERGE="$SCRATCH/t-cos-merge.jsonl"; TCOS_RERUN="$SCRATCH/t-cos-rerun.jsonl"; TCOS_RO="$SCRATCH/t-cos-ro.jsonl"; TCOS_POSTED="$SCRATCH/t-cos-posted.jsonl"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"herdr pane run dev-1 \"run tests\""}}]}}' > "$TCOS_HERDR"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"gh pr merge 42 --squash"}}]}}' > "$TCOS_MERGE"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"gh run rerun 12345"}}]}}' > "$TCOS_RERUN"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"herdr tab list && gh pr list"}}]}}' > "$TCOS_RO"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"herdr pane run dev-1 \"go\" && uv run python ~/.claude/scripts/board.py status working \"State: Active\""}}]}}' > "$TCOS_POSTED"
+out=$(br '{"session_id":"c1","agent_type":"cos","transcript_path":"'"$TCOS_HERDR"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && printf '%s' "$out" | grep -q 'State:' \
+  && ok "cos seat dispatching via herdr pane run is reminded with executive format" || bad "cos herdr reminder: $out"
+out=$(br '{"session_id":"c2","agent_type":"cos","transcript_path":"'"$TCOS_MERGE"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "cos seat merging via gh pr merge is reminded" || bad "cos gh pr merge reminder: $out"
+out=$(br '{"session_id":"c3","agent_type":"cos","transcript_path":"'"$TCOS_RERUN"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "cos seat rerunning CI via gh run rerun is reminded" || bad "cos gh run rerun reminder: $out"
+out=$(br '{"session_id":"c4","agent_type":"cos","transcript_path":"'"$TCOS_RO"'"}')
+[ -z "$out" ] && ok "cos seat read-only herdr/gh inspection is not reminded" || bad "cos read-only reminded: $out"
+out=$(br '{"session_id":"c5","agent_type":"dev","transcript_path":"'"$TCOS_HERDR"'"}')
+[ -z "$out" ] && ok "dev seat is unaffected by cos-only herdr orchestration rules" || bad "dev seat triggered cos rule: $out"
+out=$(br '{"session_id":"c6","agent_type":"cos","transcript_path":"'"$TCOS_POSTED"'"}')
+[ -z "$out" ] && ok "cos seat posting to Board after herdr dispatch is not reminded" || bad "cos posted reminded: $out"
 
 section "first_turn.py & fleet.py edge cases"
 FT_HOME="$SCRATCH/fthome"; FT_REPO="$SCRATCH/myproj"
