@@ -108,7 +108,13 @@ a fresh one, carrying its handoff. Any seat (especially `cos`) can check or wait
 native Board inbox via `board.py inbox --unread`, `board.py inbox --wait 30m`
 (for event-driven background wake when another seat or teammate mentions
 `@<principal-handle>/<seat>` or `@[actor-id]`), and
-`board.py inbox --mark-read <id>`. Channel names are the repo's folder name in lowercase, with
+`board.py inbox --mark-read <id>`. To clean up abandoned seat threads left open when a
+session closed without running `board.py checkout`, run `board.py sweep` (preview-only by
+default: flags owned non-CoS threads idle >7d or `done` >24h; customize with `--older-than` /
+`--done-older-than`, pass `--include-cos` to include `cos`/`*-cos`, and pass `--apply` to
+re-read each candidate with atomic label preconditions and mark it `state=off, closed=true`
+with an audit reply — foreign-principal threads and recently active/label-reopened threads are
+left untouched). Channel names are the repo's folder name in lowercase, with
 any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
 `my-app/status`), so folder names that differ only in case or punctuation share a channel:
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
@@ -400,7 +406,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-238 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+241 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
