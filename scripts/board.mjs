@@ -444,19 +444,26 @@ export function verifyLifecycleFreshness(entry, root, eventWindow, nowMs) {
   if (!hasUneditedRootChanges(root)) {
     return { status: "verified", activityMs: entry.activityMs };
   }
-  if (!eventWindow?.ok) {
+  if (!eventWindow?.ok || !Array.isArray(eventWindow.events)) {
     return { status: "unverified", reason: eventWindow?.reason || "events_unavailable" };
+  }
+  // Conservatively fail closed if any labels.changed event in the window has a malformed timestamp.
+  for (const ev of eventWindow.events) {
+    if (ev?.type === "labels.changed" && parseIsoMs(ev.createdAt) === 0) {
+      return { status: "unverified", reason: "events_unavailable" };
+    }
   }
   const labelMs = extractLatestLifecycleLabelMs(eventWindow.events, entry.id);
   const effectiveMs = Math.max(entry.activityMs, labelMs);
   if (nowMs - effectiveMs <= entry.thresholdMs) {
     return { status: "active", activityMs: effectiveMs };
   }
-  // Safe to sweep only when the channel event window covers the full freshness window:
-  // either fewer than SWEEP_EVENT_WINDOW_LIMIT events exist (complete history), or the
-  // oldest event in the window is already older than nowMs - thresholdMs.
+  // Safe to sweep only when the channel event window strictly spans back before cutoffMs.
+  // Never trust events.length < SWEEP_EVENT_WINDOW_LIMIT as "complete": Board can prune
+  // superseded events (e.g. removed reactions) after slicing the last N entries, yielding
+  // a short page whose oldest event is still newer than cutoffMs.
   const cutoffMs = nowMs - entry.thresholdMs;
-  if (eventWindow.complete || (eventWindow.oldestMs > 0 && eventWindow.oldestMs <= cutoffMs)) {
+  if (eventWindow.oldestMs > 0 && eventWindow.oldestMs < cutoffMs) {
     return { status: "verified", activityMs: effectiveMs };
   }
   return { status: "unverified", reason: "events_window_truncated" };
@@ -475,13 +482,15 @@ async function fetchChannelEventWindow(b, channel) {
     let oldestMs = 0;
     for (const ev of events) {
       const ms = parseIsoMs(ev?.createdAt);
+      if (ev?.type === "labels.changed" && ms === 0) {
+        return { ok: false, reason: "events_unavailable", error: "malformed labels.changed timestamp" };
+      }
       if (ms > 0 && (oldestMs === 0 || ms < oldestMs)) oldestMs = ms;
     }
     return {
       ok: true,
       events,
       oldestMs,
-      complete: events.length < SWEEP_EVENT_WINDOW_LIMIT,
     };
   } catch (err) {
     return {

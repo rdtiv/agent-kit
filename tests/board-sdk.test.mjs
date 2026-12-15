@@ -1650,16 +1650,49 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       verifyLifecycleFreshness(
         staleEntry,
         { version: 68, revision: 2 },
-        { ok: true, events: [], complete: false, oldestMs: nowMs - 2 * 3_600_000 },
+        { ok: true, events: [], oldestMs: nowMs - 2 * 3_600_000 },
         nowMs,
       ),
       { status: "unverified", reason: "events_window_truncated" },
+    );
+    // Short recent-only event page (<100 events) or empty event list must still fail closed.
+    assert.deepEqual(
+      verifyLifecycleFreshness(
+        staleEntry,
+        { version: 5, revision: 2 },
+        { ok: true, events: [], complete: true, oldestMs: 0 },
+        nowMs,
+      ),
+      { status: "unverified", reason: "events_window_truncated" },
+    );
+    assert.deepEqual(
+      verifyLifecycleFreshness(
+        staleEntry,
+        { version: 5, revision: 2 },
+        { ok: true, events: [], complete: true, oldestMs: nowMs - staleEntry.thresholdMs },
+        nowMs,
+      ),
+      { status: "unverified", reason: "events_window_truncated" },
+    );
+    // Malformed createdAt on a labels.changed event fails closed as events_unavailable.
+    assert.deepEqual(
+      verifyLifecycleFreshness(
+        staleEntry,
+        { version: 5, revision: 2 },
+        {
+          ok: true,
+          events: [{ type: "labels.changed", createdAt: "not-a-date", payload: { id: "m1", set: { state: "working" } } }],
+          oldestMs: nowMs - 8 * 86_400_000,
+        },
+        nowMs,
+      ),
+      { status: "unverified", reason: "events_unavailable" },
     );
     assert.equal(
       verifyLifecycleFreshness(
         staleEntry,
         { version: 68, revision: 2 },
-        { ok: true, events: [], complete: false, oldestMs: nowMs - 8 * 86_400_000 },
+        { ok: true, events: [], oldestMs: nowMs - 8 * 86_400_000 },
         nowMs,
       ).status,
       "verified",
@@ -1774,6 +1807,26 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     }
     mock.channelEvents.set(sweepChan, flooded);
     const previewFlooded = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
+    // Short recent-only event page (<100 events, e.g. after server-side reaction pruning) and empty page must also fail closed.
+    mock.channelEvents.set(sweepChan, [
+      {
+        cursor: "11001",
+        type: "labels.changed",
+        createdAt: new Date(Date.now() - 30_000).toISOString(),
+        payload: { id: reopenMsg.id, set: { branch: "short-page-1" } },
+        message: reopenMsg,
+      },
+      {
+        cursor: "11002",
+        type: "labels.changed",
+        createdAt: new Date(Date.now() - 20_000).toISOString(),
+        payload: { id: reopenMsg.id, set: { branch: "short-page-2" } },
+        message: reopenMsg,
+      },
+    ]);
+    const previewShortRecent = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
+    mock.channelEvents.set(sweepChan, []);
+    const previewEmptyEvents = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
     mock.channelEvents.set(sweepChan, savedChanEvents);
 
     // Strict flag validation: bad duration, missing value, --seat --dry-run --apply, typo flag, slash channel, =value syntax.
@@ -1830,6 +1883,10 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       assert.ok(!previewErr501.candidates.some((c) => c.seat === "mk-reopen"));
       assert.ok(previewFlooded.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_window_truncated"));
       assert.ok(!previewFlooded.candidates.some((c) => c.seat === "mk-reopen"));
+      assert.ok(previewShortRecent.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_window_truncated"));
+      assert.ok(!previewShortRecent.candidates.some((c) => c.seat === "mk-reopen"));
+      assert.ok(previewEmptyEvents.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_window_truncated"));
+      assert.ok(!previewEmptyEvents.candidates.some((c) => c.seat === "mk-reopen"));
 
       assert.equal(preview.mode, "preview");
       assert.deepEqual(preview.candidates.map((c) => c.seat).sort(), ["mk-done", "mk-old", "mk-race"]);
