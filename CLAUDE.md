@@ -9,13 +9,14 @@ This repository owns the Claude Code delegation kit installed into `~/.claude` (
 - **Check count contract:** `README.md` documents the exact `verify.sh` pass count; `./verify.sh` fails if `README.md` drifts from the real check count.
 - **macOS compatibility:** `verify.sh`, `install.sh`, and `sync-repo.sh` must run on macOS `/bin/bash` 3.2 (avoid Bash 4+ features and apostrophes inside comments within `<(...)` process substitutions) and handle symlinked `TMPDIR` paths (like `/var` -> `/private/var`).
 
-## Board (`scripts/board.mjs` & `scripts/board.py`)
+## Board (`scripts/board.mjs`, `scripts/machine-registry.mjs` & `scripts/board.py`)
 
-`scripts/board.mjs` talks directly to the pinned `@vercel/board@0.81.0` SDK installed into `~/.claude/lib/board` (manifest and lockfile live in `scripts/board-runtime/`). `scripts/board.py` is a thin compatibility shim that resolves the seat name and delegates to `board.mjs`.
+`scripts/board.mjs` talks directly to the pinned `@vercel/board@0.81.0` SDK installed into `~/.claude/lib/board` (manifest and lockfile live in `scripts/board-runtime/`). `scripts/machine-registry.mjs` provides pure cross-platform (macOS, Linux, Windows) repository, worktree, CLI, and capability discovery for `register-machine` and `machines` on `fleet/machines`. `scripts/board.py` is a thin compatibility shim that resolves the seat name and delegates to `board.mjs`.
 
 Do not violate these rules when editing or testing Board:
 
-- **Never shell out to raw `vercel board post` or `reply`:** All writes (`checkin`, `status`, `--attach`, `checkout`) go through `board.mjs` so root-card edits, label hygiene, and cross-Mac seat continuity remain atomic.
+- **Never shell out to raw `vercel board post` or `reply`:** All writes (`checkin`, `status`, `--attach`, `checkout`, `register-machine`) go through `board.mjs` so root-card edits, label hygiene, and cross-machine continuity remain atomic.
+- **Machine registry hygiene (`fleet/machines`):** `register-machine` upserts ONE durable root card per machine (`kind=machine`, `machine=<slug>`, `agent-kit.machine.v1` JSON) by editing in place without posting heartbeat replies. Never put credentials, tokens, userinfo from git remotes, or internal share/UNC paths on Board; declare abstract tags (e.g. `office-lan`, `file-servers`) in untracked local `~/.config/agent-kit/machine.json` or `--cap`.
 - **Root-only labels:** `state`, `seat`, `machine`, `closed`, `handoff_att`, and `handoff_at` live ONLY on the thread root card, never on replies (Board label queries match any message in a thread).
 - **Nested profile paths & safe local filenames:** `profileSlug` allows `@vercel/board@0.81.0` nested `/` profile paths (up to 128 chars, matching `PROFILE_NAME`), while `seatFileSlug` flattens `/` to `--` for local thread caches and handoff `.md` filenames so nested profiles never traverse directories or break `closed/` archiving.
 - **Handoff attachment naming:** `status --attach` stamps `handoff_att` / `handoff_at` on the root card when the attachment basename matches `<seatFileSlug>.md`; `fetch-handoff` writes atomically to `~/dev/handoffs/<project>/<seatFileSlug>.md` (preserving the prior copy as `.md.prev`).

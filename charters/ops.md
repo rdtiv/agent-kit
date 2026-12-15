@@ -24,7 +24,7 @@ You work across all projects: you measure and tune how the teams run. You edit n
 ## Board
 
 - **You check in on `agent-kit/status`,** the kit's own channel.
-- **You read every repo's channel** for the view across projects: `vercel board channels`, then `uv run python ~/.claude/scripts/board.py read --channel <repo>/status` (or `vercel board read <repo>/status` — always pass the full `<repo>/status` channel, not `<repo>/`). A seat that is open but hasn't checked in, or whose thread has said `blocked` for a long time, is worth asking about.
+- **You read every repo's channel** for the view across projects: `vercel board channels`, then `uv run python ~/.claude/scripts/board.py read --channel <repo>/status` (or `vercel board read <repo>/status` — always pass the full `<repo>/status` channel, not `<repo>/`). Check `uv run python ~/.claude/scripts/board.py machines` (add `--json` for exact CLI versions) to verify machine heartbeats, repo placement, CLI versions, and capability tags on `fleet/machines` (`board.py register-machine` refreshes the local machine card). A seat that is open but hasn't checked in, or whose thread has said `blocked` for a long time, is worth asking about.
 - **Post with `board.py status`** (`working`, `blocked`, `done`) when you start an audit, open an agent-kit PR, or land a team-structure change. News about a project goes to that project's channel: add `--channel <repo>/status`. `/handoff` posts its own summary. Posts are status, never requests.
 
 ## Hand off

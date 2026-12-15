@@ -29,8 +29,25 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, "..");
 const BOARD_MJS = join(REPO_DIR, "scripts", "board.mjs");
+const MACHINE_REG_MJS = join(REPO_DIR, "scripts", "machine-registry.mjs");
 
 const { parseVercelBoardUrl, parseRawHttpResponse, buildHostedBoardOptions, profileSlug, seatFileSlug, startedBeforeToday, isInvalidToken } = await import(pathToFileURL(BOARD_MJS).href);
+const {
+  MAX_CAPABILITIES,
+  MAX_CARD_CHARS,
+  buildMachineLabels,
+  computeFreshness,
+  diffManagedMachineLabels,
+  extractVersion,
+  filterMachineRecords,
+  formatMachineCard,
+  normalizeMachineId,
+  parseGitRemote,
+  parseMachineCard,
+  readMachineConfig,
+  resolveCommandExec,
+  scanRepos,
+} = await import(pathToFileURL(MACHINE_REG_MJS).href);
 
 function createMockBoardServer() {
   let nextMsg = 1;
@@ -40,8 +57,23 @@ function createMockBoardServer() {
   const attachments = new Map(); // id -> { id, name, type, data: Buffer }
   const calls = [];
   let failDownloadIds = new Set();
+  const clientIds = new Map();
   let failThreadsOnce = false;
   let failLabelsOnce = false;
+  let forceTruncated = false;
+  let simulatePostRace = null;
+  const DEFAULT_PRINCIPAL = "usr_test";
+
+  const parseProfile = (hdr) => {
+    const raw = String(hdr || "").trim();
+    if (!raw) return null;
+    return raw.split(";")[0].trim() || null;
+  };
+  const makeBy = (profile, principal = DEFAULT_PRINCIPAL) => ({
+    actor: profile ? `${principal}+${profile}` : principal,
+    principal,
+    profile: profile || null,
+  });
 
   const nextIso = () => new Date(Date.now() + ++clockTick * 1000).toISOString();
 
@@ -79,11 +111,44 @@ function createMockBoardServer() {
       res.end(JSON.stringify(data));
     };
 
+    const reqProfile = parseProfile(req.headers["x-board-profile"]);
+    const reqBy = makeBy(reqProfile, DEFAULT_PRINCIPAL);
+
+    // GET /me
+    if (req.method === "GET" && u.pathname === "/me") {
+      return json(200, {
+        actor: reqBy.actor,
+        principal: reqBy.principal,
+        kind: "user",
+        handle: reqProfile || "test",
+        name: reqProfile || "test",
+        avatar: null,
+        profile: reqBy.profile,
+        expiresAt: null,
+        can: {},
+      });
+    }
+
     // POST /messages (post or reply)
     if (req.method === "POST" && u.pathname === "/messages") {
-      const id = `msg_${nextMsg++}`;
       const parent = body.re ? messages.get(body.re) : null;
       const channel = parent ? parent.channel : body.channel;
+      if (simulatePostRace && body.id) {
+        const hook = simulatePostRace;
+        simulatePostRace = null;
+        hook({ channel, body, by: reqBy });
+      }
+      if (body.id) {
+        const key = `${channel}:${body.id}`;
+        const prev = clientIds.get(key);
+        if (prev) {
+          if (prev.text === (body.text || "")) {
+            return json(200, { message: prev });
+          }
+          return json(409, { error: { code: "duplicate_id", message: "that id was already used for a different write" } });
+        }
+      }
+      const id = `msg_${nextMsg++}`;
       const atts = (body.attachments || [])
         .map((aid) => attachments.get(aid))
         .filter(Boolean)
@@ -94,12 +159,14 @@ function createMockBoardServer() {
         re: body.re || null,
         text: body.text || "",
         labels: { ...(body.labels || {}) },
+        by: reqBy,
         attachments: atts,
         createdAt: nextIso(),
         revision: 1,
         noSync: Boolean(body.noSync),
       };
       messages.set(id, msg);
+      if (body.id) clientIds.set(`${channel}:${body.id}`, msg);
       return json(201, { message: msg });
     }
 
@@ -159,6 +226,9 @@ function createMockBoardServer() {
           last: replies.length ? replies[replies.length - 1] : null,
         });
       }
+      if (forceTruncated) {
+        return json(200, { threads: summaries.slice(-limit), cursor: "cur_more", older: true });
+      }
       return json(200, { threads: summaries.slice(-limit), cursor: null, older: false });
     }
 
@@ -203,7 +273,7 @@ function createMockBoardServer() {
     return json(404, { error: { code: "not_found", message: `${req.method} ${u.pathname}` } });
   });
 
-  function seedMessage({ channel, re = null, text = "", labels = {}, attachments: atts = [] }) {
+  function seedMessage({ channel, re = null, text = "", labels = {}, attachments: atts = [], by, clientId = null }) {
     const id = `msg_${nextMsg++}`;
     const msg = {
       id,
@@ -211,12 +281,14 @@ function createMockBoardServer() {
       re,
       text,
       labels: { ...labels },
+      ...(by !== undefined ? { by } : {}),
       attachments: atts,
       createdAt: nextIso(),
       revision: 1,
       noSync: false,
     };
     messages.set(id, msg);
+    if (clientId) clientIds.set(`${channel}:${clientId}`, msg);
     return msg;
   }
 
@@ -233,6 +305,7 @@ function createMockBoardServer() {
     calls,
     messages,
     attachments,
+    makeBy,
     seedMessage,
     seedAttachment,
     setFailDownload: (ids) => {
@@ -243,6 +316,12 @@ function createMockBoardServer() {
     },
     setFailLabelsOnce: (v) => {
       failLabelsOnce = v;
+    },
+    setForceTruncated: (v) => {
+      forceTruncated = v;
+    },
+    setSimulatePostRace: (fn) => {
+      simulatePostRace = fn;
     },
   };
 }
@@ -867,6 +946,337 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     assert.match(unreachableOut, /board:/);
   });
 
+  // 18b. Cross-platform machine & repo registry unit tests + mock Board upsert/filter flow.
+  const scanHome = join(scratch, "scan-home");
+  const devRoot = join(scanHome, "dev");
+  const extRoot = join(scratch, "corp-repos");
+  const makeFakeRepo = (rootDir, name, originUrl, branch = "main") => {
+    const dir = join(rootDir, name);
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, ".git", "HEAD"), `ref: refs/heads/${branch}\n`, "utf8");
+    if (originUrl) {
+      writeFileSync(
+        join(dir, ".git", "config"),
+        `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${originUrl}\n`,
+        "utf8",
+      );
+    }
+    return dir;
+  };
+  const bfMain = makeFakeRepo(devRoot, "BF", "git@github.com:rdtiv/bf.git", "main");
+  const bfWtGitDir = join(bfMain, ".git", "worktrees", "BF-wt-sheet-trace");
+  mkdirSync(bfWtGitDir, { recursive: true });
+  writeFileSync(join(bfWtGitDir, "commondir"), "../..\n", "utf8");
+  writeFileSync(join(bfWtGitDir, "HEAD"), "ref: refs/heads/feat/sheet-trace\n", "utf8");
+  mkdirSync(join(devRoot, "BF-wt-sheet-trace"), { recursive: true });
+  // Relative gitdir path (as produced by modern git worktree add --relative-paths)
+  writeFileSync(join(devRoot, "BF-wt-sheet-trace", ".git"), "gitdir: ../BF/.git/worktrees/BF-wt-sheet-trace\n", "utf8");
+
+  // Origin-less primary + linked worktree must group together under `local/local-only`.
+  const localMain = makeFakeRepo(devRoot, "local-only", null, "draft");
+  const localWtGitDir = join(localMain, ".git", "worktrees", "local-only-wt");
+  mkdirSync(localWtGitDir, { recursive: true });
+  writeFileSync(join(localWtGitDir, "commondir"), "../..\n", "utf8");
+  writeFileSync(join(localWtGitDir, "HEAD"), "ref: refs/heads/exp\n", "utf8");
+  mkdirSync(join(devRoot, "local-only-wt"), { recursive: true });
+  writeFileSync(join(devRoot, "local-only-wt", ".git"), `gitdir: ${localWtGitDir}\n`, "utf8");
+
+  makeFakeRepo(devRoot, "mc", '"https://github.com/rdtiv/mc.git/"', "main");
+  makeFakeRepo(devRoot, "llm-basics", "https://github.com/rdtiv/tirocine.git", "main");
+  makeFakeRepo(devRoot, "tirocine", "https://origin.cursor.com/rdtiv/tirocine.git", "dev");
+  makeFakeRepo(devRoot, "secret-remote", "https://ghp_SUPERSECRET@github.com/rdtiv/private-app.git?token=abc#frag", "main");
+  makeFakeRepo(devRoot, "file-remote", "file://fileserver/finance/ledger.git", "main");
+  makeFakeRepo(extRoot, "ext-app", "git@github.com:/rdtiv/ext-app.git", "main");
+  mkdirSync(join(devRoot, "node_modules", "ignored-pkg", ".git"), { recursive: true });
+  mkdirSync(join(devRoot, ".hidden", ".git"), { recursive: true });
+
+  const { repos: scanned, roots: scannedRoots } = scanRepos(
+    [devRoot, extRoot, join(scanHome, "does-not-exist")],
+    scanHome,
+  );
+  check("machine-registry parses remotes safely, strips credentials, rejects file://, aliases non-home roots, and groups worktrees", () => {
+    assert.deepEqual(parseGitRemote("git@github.com:rdtiv/bf.git"), { host: "github.com", repo: "rdtiv/bf" });
+    assert.deepEqual(parseGitRemote("git@github.com:/rdtiv/ext-app.git/"), { host: "github.com", repo: "rdtiv/ext-app" });
+    assert.deepEqual(parseGitRemote("https://github.com/rdtiv/mc"), { host: "github.com", repo: "rdtiv/mc" });
+    assert.deepEqual(parseGitRemote("https://github.com/rdtiv/mc.git/"), { host: "github.com", repo: "rdtiv/mc" });
+    assert.deepEqual(parseGitRemote("https://origin.cursor.com/rdtiv/tirocine.git"), {
+      host: "origin.cursor.com",
+      repo: "rdtiv/tirocine",
+    });
+    assert.deepEqual(parseGitRemote("ssh://git@github.com:22/rdtiv/agent-kit.git"), {
+      host: "github.com",
+      repo: "rdtiv/agent-kit",
+    });
+    assert.equal(parseGitRemote("file://fileserver/finance/ledger.git"), null, "file:// remotes must be rejected");
+    assert.equal(parseGitRemote("\\\\fileserver\\share\\repo.git"), null, "UNC remotes must be rejected");
+    assert.deepEqual(
+      parseGitRemote("https://ghp_SUPERSECRET@github.com/rdtiv/private-app.git?token=abc#frag"),
+      { host: "github.com", repo: "rdtiv/private-app" },
+    );
+    const scannedJson = JSON.stringify({ scanned, scannedRoots });
+    assert.ok(!scannedJson.includes("ghp_SUPERSECRET"), "remote userinfo must never appear");
+    assert.ok(!scannedJson.includes("fileserver"), "file:// host must never appear");
+    assert.ok(!scannedJson.includes("corp-repos"), "non-home absolute root name must be aliased");
+    assert.deepEqual(scannedRoots, ["~/dev", "root#1"]);
+
+    const byName = new Map(scanned.map((r) => [r.repo, r]));
+    assert.equal(byName.get("rdtiv/bf")?.path, "~/dev/BF");
+    assert.equal(byName.get("rdtiv/bf")?.worktrees, 1);
+    assert.equal(byName.get("rdtiv/mc")?.path, "~/dev/mc");
+    assert.equal(byName.get("rdtiv/ext-app")?.path, "root#1/ext-app");
+    assert.equal(byName.get("rdtiv/tirocine")?.clones?.length, 2);
+    assert.equal(byName.get("local/local-only")?.branch, "draft");
+    assert.equal(byName.get("local/local-only")?.worktrees, 1, "origin-less worktree must group with primary via commonDir");
+    assert.equal(byName.has("local/local-only-wt"), false);
+    assert.equal(byName.has("local/node_modules"), false);
+    assert.equal(byName.has("local/.hidden"), false);
+
+    // Explicit dotted labels stay distinct; unsluggable explicit labels fail closed.
+    assert.equal(normalizeMachineId("office.lab-east"), "office-lab-east");
+    assert.equal(normalizeMachineId("office.lab-west"), "office-lab-west");
+    assert.equal(normalizeMachineId(undefined, "laptop-15.local"), "laptop-15");
+    assert.throws(() => normalizeMachineId("!!!"), /invalid machine label/);
+
+    // Version extraction never echoes arbitrary stdout.
+    assert.equal(extractVersion("claude 2.1.347 (Claude Code)"), "2.1.347");
+    assert.equal(extractVersion("Error: /Users/dan/secret/path failed"), "installed");
+
+    // Card size budgeting under @vercel/board's 10,000-char limit (50 and 100 long repos).
+    const makeBigRecord = (count) => ({
+      schema: "agent-kit.machine.v1",
+      machine: "bigbox",
+      os: "macos",
+      arch: "arm64",
+      tier: "workstation",
+      ram_gb: 64,
+      node: "v24.0.0",
+      capabilities: ["office-lan"],
+      clis: { claude: "2.1.347" },
+      herdr_peers: ["air"],
+      roots: ["~/dev"],
+      repos: Array.from({ length: count }, (_, i) => ({
+        repo: `rdtiv/long-enterprise-repository-name-${String(i).padStart(3, "0")}`,
+        path: `~/dev/long-enterprise-repository-name-${String(i).padStart(3, "0")}`,
+        branch: `feat/very-long-branch-name-for-slice-${i}`,
+      })),
+      updated_at: new Date().toISOString(),
+    });
+    const card50 = formatMachineCard(makeBigRecord(50));
+    assert.ok(card50.length <= MAX_CARD_CHARS, `50-repo card too long: ${card50.length}`);
+    assert.equal(parseMachineCard(card50)?.repos.length, 50, "50-repo card JSON must remain intact");
+    const card100 = formatMachineCard(makeBigRecord(100));
+    assert.ok(card100.length <= MAX_CARD_CHARS, `100-repo card too long: ${card100.length}`);
+    assert.equal(parseMachineCard(card100)?.repos.length, 100, "100-repo card must compact rather than slice JSON");
+    assert.throws(() => formatMachineCard(makeBigRecord(250)), /exceeds Board's .* budget/);
+
+    // Anchored JSON parsing ignores earlier fake fences & validates types.
+    const spoofed = "```json\n{\"schema\":\"agent-kit.machine.v1\",\"machine\":\"evil\"}\n```\nreal tail\n```json\n" +
+      JSON.stringify(makeBigRecord(1)) + "\n```";
+    assert.equal(parseMachineCard(spoofed)?.machine, "bigbox");
+    assert.equal(parseMachineCard("```json\n{\"schema\":\"agent-kit.machine.v1\",\"machine\":\"bad\",\"repos\":\"nope\"}\n```"), null);
+
+    // Exact ms freshness boundary (30m20s is stale, not online; future >5m is unknown).
+    const nowMs = Date.now();
+    assert.equal(computeFreshness(new Date(nowMs - 30 * 60_000).toISOString(), nowMs).state, "online");
+    assert.equal(computeFreshness(new Date(nowMs - (30 * 60_000 + 20_000)).toISOString(), nowMs).state, "stale");
+    assert.equal(computeFreshness(new Date(nowMs - 48 * 3600_000).toISOString(), nowMs).state, "offline");
+    assert.equal(computeFreshness(new Date(nowMs + 10 * 60_000).toISOString(), nowMs).state, "unknown");
+
+    // Labels: no misleading static status=online, removes stale status/cap/cli labels, aligned cap limit.
+    const labelsWin = buildMachineLabels({
+      machine: "win",
+      os: "windows",
+      arch: "x64",
+      tier: "workstation",
+      repos: [],
+      clis: { claude: "2.1.0" },
+      capabilities: Array.from({ length: 15 }, (_, i) => `cap-${i}`),
+    });
+    assert.equal(labelsWin.status, undefined, "static status=online must not be stamped");
+    assert.equal(
+      Object.keys(labelsWin).filter((k) => k.startsWith("cap_")).length,
+      MAX_CAPABILITIES,
+    );
+    const diff = diffManagedMachineLabels(
+      { kind: "machine", machine: "win", status: "online", cap_office_lan: "1", cap_old_tag: "1", cli_claude: "1", cli_docker: "1" },
+      buildMachineLabels({
+        machine: "win",
+        os: "windows",
+        arch: "x64",
+        tier: "workstation",
+        repos: [],
+        clis: { claude: "2.1.0" },
+        capabilities: ["office-lan"],
+      }),
+    );
+    assert.deepEqual(diff.unset.sort(), ["cap_old_tag", "cli_docker", "status"]);
+
+    // Windows .cmd npm shim resolution without shell interpolation.
+    const fakeWinBin = join(scratch, "fake-win-bin");
+    const fakeJsEntry = join(fakeWinBin, "node_modules", "vercel", "dist", "index.js");
+    mkdirSync(dirname(fakeJsEntry), { recursive: true });
+    writeFileSync(fakeJsEntry, "console.log('68.0.0');\n", "utf8");
+    const fakeCmd = join(fakeWinBin, "vercel.cmd");
+    writeFileSync(fakeCmd, '@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\vercel\\dist\\index.js" %*\r\n', "utf8");
+    const resolvedWin = resolveCommandExec(fakeCmd, scanHome, "win32");
+    assert.equal(resolvedWin?.cmd, process.execPath);
+    assert.deepEqual(resolvedWin?.prefixArgs, [fakeJsEntry]);
+
+    // BOM-prefixed machine.json succeeds; malformed & UNC machine.json fail closed.
+    const bomCfg = join(scratch, "bom-machine.json");
+    writeFileSync(bomCfg, "\uFEFF" + JSON.stringify({ label: "win.office", roots: [devRoot], capabilities: ["office-lan"] }), "utf8");
+    assert.equal(readMachineConfig(bomCfg).label, "win.office");
+    const badCfg = join(scratch, "bad-machine.json");
+    writeFileSync(badCfg, "{not valid json", "utf8");
+    assert.throws(() => readMachineConfig(badCfg), /malformed JSON/);
+    const uncCfg = join(scratch, "unc-machine.json");
+    writeFileSync(uncCfg, JSON.stringify({ roots: ["\\\\fileserver\\share"] }), "utf8");
+    assert.throws(() => readMachineConfig(uncCfg), /network\/UNC/);
+  });
+
+  // Live upsert + edit-in-place + duplicate healing + malformed card skipping + missing BOARD_URL refusal.
+  const isoEnv = {
+    AGENT_KIT_CAPS: "",
+    AGENT_KIT_REPO_ROOTS: "",
+    AGENT_KIT_SKIP_CLI_PROBE: "1",
+  };
+  const winHome = join(scratch, "win-home");
+  mkdirSync(join(winHome, ".config", "agent-kit"), { recursive: true });
+  writeFileSync(
+    join(winHome, ".config", "agent-kit", "machine.json"),
+    JSON.stringify({
+      label: "office-win",
+      tier: "workstation",
+      roots: [devRoot],
+      capabilities: ["office-lan", "file-servers"],
+    }),
+    "utf8",
+  );
+  // Missing BOARD_URL & BOARD_SCOPE must refuse live register-machine cleanly (and emit valid JSON under --json).
+  const noTargetReg = JSON.parse(
+    await runBoard(winHome, ["register-machine", "--json"], { ...isoEnv, BOARD_URL: "", BOARD_SCOPE: "" }),
+  );
+  const reg1 = JSON.parse(await runBoard(winHome, ["register-machine", "--json"], isoEnv));
+  const reg2 = JSON.parse(await runBoard(winHome, ["register-machine", "--cap", "extra-tag", "--json"], isoEnv));
+  // Seed an OWNED duplicate card for `office-win`, a FOREIGN principal card with the SAME profile,
+  // a card missing `by` metadata, and a malformed card in `fleet/machines`.
+  const dupWin = mock.seedMessage({
+    channel: "fleet/machines",
+    text: "[office-win] stale duplicate",
+    labels: { kind: "machine", machine: "office-win" },
+    by: mock.makeBy("machine/office-win"),
+  });
+  dupWin.createdAt = new Date(Date.now() - 60_000).toISOString();
+  const foreignSameProfile = mock.seedMessage({
+    channel: "fleet/machines",
+    text: "[office-win] foreign principal card",
+    labels: { kind: "machine", machine: "office-win" },
+    by: mock.makeBy("machine/office-win", "usr_foreign"),
+  });
+  const missingByCard = mock.seedMessage({
+    channel: "fleet/machines",
+    text: "[office-win] missing by card",
+    labels: { kind: "machine", machine: "office-win" },
+  });
+  mock.seedMessage({
+    channel: "fleet/machines",
+    text: "[corrupt] no json block here",
+    labels: { kind: "machine", machine: "corrupt" },
+  });
+  const reg3 = JSON.parse(await runBoard(winHome, ["register-machine", "--json"], isoEnv));
+  const regMini = JSON.parse(
+    await runBoard(
+      scanHome,
+      ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+      isoEnv,
+    ),
+  );
+  // Truncated scan with a foreign card for `trunc-host` (existing=1, owned=0, truncated=true) must refuse to post.
+  mock.seedMessage({
+    channel: "fleet/machines",
+    text: "[trunc-host] foreign card",
+    labels: { kind: "machine", machine: "trunc-host" },
+    by: mock.makeBy("machine/trunc-host", "usr_foreign"),
+  });
+  mock.setForceTruncated(true);
+  const truncReg = JSON.parse(
+    await runBoard(
+      scanHome,
+      ["register-machine", "--machine", "trunc-host", "--root", devRoot, "--json"],
+      isoEnv,
+    ),
+  );
+  mock.setForceTruncated(false);
+  // Concurrent initial registration race: another runner wins `id: reg-race-host` before our POST lands -> 409 duplicate_id -> re-read & update.
+  let racedMsgId = null;
+  mock.setSimulatePostRace(({ channel, body, by }) => {
+    const winner = mock.seedMessage({
+      channel,
+      text: "[race-host] winner initial post",
+      labels: { kind: "machine", machine: "race-host" },
+      by,
+      clientId: body.id,
+    });
+    racedMsgId = winner.id;
+  });
+  const raceReg = JSON.parse(
+    await runBoard(
+      scanHome,
+      ["register-machine", "--machine", "race-host", "--root", devRoot, "--json"],
+      isoEnv,
+    ),
+  );
+  const fleetByRepo = JSON.parse(await runBoard(scanHome, ["machines", "--repo", "bf", "--json"], isoEnv));
+  const fleetByCaps = JSON.parse(
+    await runBoard(scanHome, ["machines", "--cap", "office-lan", "--cap", "file-servers", "--json"], isoEnv),
+  );
+  check("register-machine requires BOARD_URL/SCOPE, enforces message.by ownership, guards truncation/duplicate_id, archives only owned duplicates, and escapes backticks", () => {
+    assert.equal(noTargetReg.action, "error");
+    assert.match(noTargetReg.error, /BOARD_URL or BOARD_SCOPE/);
+    assert.equal(reg1.action, "registered");
+    assert.equal(reg2.action, "updated");
+    assert.equal(reg2.id, reg1.id, "second heartbeat must edit the same root card");
+    assert.equal(reg3.id, reg1.id);
+    assert.equal(reg3.archived_duplicates, 1, "only owned duplicate machine card must be archived");
+    assert.equal(mock.messages.get(dupWin.id).labels.kind, "machine_archived");
+    assert.equal(mock.messages.get(foreignSameProfile.id).labels.kind, "machine", "foreign principal card must never be relabeled");
+    assert.equal(mock.messages.get(foreignSameProfile.id).text, "[office-win] foreign principal card", "foreign principal card must never be edited");
+    assert.equal(mock.messages.get(missingByCard.id).labels.kind, "machine", "card missing by metadata must never be relabeled");
+    assert.equal(truncReg.action, "aborted", "truncated scan with only foreign matches must refuse to post");
+    assert.equal(raceReg.action, "updated", "409 duplicate_id race must re-read and update winner instead of duplicating");
+    assert.equal(raceReg.id, racedMsgId);
+    const raceCards = [...mock.messages.values()].filter((m) => m.labels?.machine === "race-host");
+    assert.equal(raceCards.length, 1, "concurrent initial race must leave exactly one card");
+    const repliesOnWin = [...mock.messages.values()].filter((m) => m.re === reg1.id);
+    assert.equal(repliesOnWin.length, 0, "heartbeats must not create reply spam");
+    const winCard = mock.messages.get(reg1.id);
+    assert.equal(winCard.labels.cap_office_lan, "1");
+    assert.equal(winCard.labels.cap_file_servers, "1");
+    assert.equal(winCard.labels.cap_extra_tag, undefined, "removed cap label must be unset");
+    assert.equal(winCard.labels.status, undefined, "static status=online must not be set");
+    assert.equal(regMini.action, "registered");
+    assert.equal(fleetByRepo.machines.length, 3, "malformed card must be skipped without breaking fleet list");
+    assert.equal(fleetByCaps.machines.length, 1);
+    assert.equal(fleetByCaps.machines[0].machine, "office-win");
+    assert.equal(fleetByCaps.machines[0].id, reg1.id);
+    // Triple backticks inside raw repo paths must be JSON-escaped across all formatMachineCard tiers.
+    const btCard = formatMachineCard({
+      schema: "agent-kit.machine.v1",
+      machine: "bt-box",
+      os: "darwin",
+      arch: "arm64",
+      tier: "workstation",
+      updated_at: "2026-12-14T21:00:00.000Z",
+      capabilities: [],
+      clis: {},
+      herdr: { installed: false, peers: [] },
+      repos: [{ repo: "rdtiv/backtick-repo", path: "~/dev/repo```evil/sub" }],
+    });
+    const btParsed = parseMachineCard(btCard);
+    assert.ok(btParsed, "card with triple backticks in path must remain parseable");
+    assert.equal(btParsed.repos[0].path, "~/dev/repo```evil/sub");
+  });
+
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
   const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
   if (hasNodeSqlite) {
@@ -932,7 +1342,24 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const readBlocked = JSON.parse(
         await runBoard(sqlHomeB, ["read", "--channel", "my-app/status", "--label", "state=blocked", "--json"], { BOARD_URL: localUrl }),
       );
-      check("real @vercel/board/backend-local SQLite server passes handoff, cross-Mac resume, reopen, and filtered read", () => {
+      const sqlReg1 = JSON.parse(
+        await runBoard(
+          sqlHomeA,
+          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          { ...isoEnv, BOARD_URL: localUrl },
+        ),
+      );
+      const sqlReg2 = JSON.parse(
+        await runBoard(
+          sqlHomeA,
+          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          { ...isoEnv, BOARD_URL: localUrl },
+        ),
+      );
+      const sqlMachines = JSON.parse(
+        await runBoard(sqlHomeB, ["machines", "--repo", "rdtiv/bf", "--json"], { ...isoEnv, BOARD_URL: localUrl }),
+      );
+      check("real @vercel/board/backend-local SQLite server passes handoff, cross-Mac resume, reopen, machine upsert, and filtered read", () => {
         assert.ok(existsSync(join(sqlDataDir, "local.db")), "expected real SQLite local.db file on disk");
         assert.match(r1, /resumed/);
         assert.match(pushSql, /handoff posted/);
@@ -941,6 +1368,11 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.notEqual(sqlThreadA, sqlThreadB);
         assert.equal(readBlocked.threads.length, 1);
         assert.equal(readBlocked.threads[0].message.id, sqlThreadB);
+        assert.equal(sqlReg1.action, "registered");
+        assert.equal(sqlReg2.action, "updated");
+        assert.equal(sqlReg2.id, sqlReg1.id);
+        assert.equal(sqlMachines.machines.length, 1);
+        assert.equal(sqlMachines.machines[0].machine, "minipro");
       });
     } finally {
       await new Promise((r) => localHttp.close(r));

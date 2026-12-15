@@ -10,6 +10,8 @@ Usage: uv run python ~/.claude/scripts/board.py checkin
        uv run python ~/.claude/scripts/board.py checkout ["<line>"]
        uv run python ~/.claude/scripts/board.py fetch-handoff
        uv run python ~/.claude/scripts/board.py read [--channel <path>] [--label k=v] [--limit <n>] [--json]
+       uv run python ~/.claude/scripts/board.py register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json]
+       uv run python ~/.claude/scripts/board.py machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json]
 
 Options: --channel <path>, --seat <name>, --attach <file>, --no-sync, --dry-run
 """
@@ -25,8 +27,33 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from seat import project_name, role_of, seat_name, session_record  # noqa: E402
 
-COMMANDS = {"checkin", "status", "checkout", "fetch-handoff", "read"}
-VALUE_FLAGS = {"--channel", "--seat", "--project", "--role", "--attach", "--id", "--limit", "--label"}
+COMMANDS = {
+    "checkin",
+    "status",
+    "checkout",
+    "fetch-handoff",
+    "read",
+    "register-machine",
+    "machines",
+}
+NON_SEAT_COMMANDS = {"read", "register-machine", "machines"}
+VALUE_FLAGS = {
+    "--channel",
+    "--seat",
+    "--project",
+    "--role",
+    "--attach",
+    "--id",
+    "--limit",
+    "--label",
+    "--machine",
+    "--tier",
+    "--root",
+    "--cap",
+    "--repo",
+    "--os",
+    "--cli",
+}
 
 
 def has_flag(argv: list[str], flag: str) -> bool:
@@ -64,19 +91,22 @@ def main() -> None:
         return
 
     extra: list[str] = []
-    rec = session_record() or {}
-    cwd = rec.get("cwd") or os.getcwd()
-    project = project_name(cwd)
+    # Machine-registry commands are cross-platform (macOS, Linux, Windows) and must never
+    # invoke Unix `ps` (via `seat.session_record`) or `git` before delegating to Node.
+    if sub not in {"register-machine", "machines"}:
+        rec = session_record() or {}
+        cwd = rec.get("cwd") or os.getcwd()
+        project = project_name(cwd)
 
-    if not has_flag(argv, "--project"):
-        extra.extend(["--project", project])
-    if not has_flag(argv, "--role"):
-        role = role_of(rec) or "session"
-        extra.extend(["--role", role])
-    if sub != "read" and not has_flag(argv, "--seat"):
-        seat = seat_name(rec, project) if rec else None
-        if seat:
-            extra.extend(["--seat", seat])
+        if not has_flag(argv, "--project"):
+            extra.extend(["--project", project])
+        if not has_flag(argv, "--role"):
+            role = role_of(rec) or "session"
+            extra.extend(["--role", role])
+        if sub not in NON_SEAT_COMMANDS and not has_flag(argv, "--seat"):
+            seat = seat_name(rec, project) if rec else None
+            if seat:
+                extra.extend(["--seat", seat])
 
     try:
         r = subprocess.run([node, str(script), *argv, *extra], timeout=45)

@@ -34,6 +34,17 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  DEFAULT_FLEET_CHANNEL,
+  buildMachineLabels,
+  collectMachineRecord,
+  computeFreshness,
+  diffManagedMachineLabels,
+  filterMachineRecords,
+  formatMachineCard,
+  parseMachineCard,
+  resolveCommandExec,
+} from "./machine-registry.mjs";
 
 const STATES = new Set(["working", "blocked", "done", "handoff", "off"]);
 const OPEN_STATES = ["working", "blocked", "done", "handoff"];
@@ -46,6 +57,8 @@ const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>
        node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--dry-run]
        node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--dry-run]
        node ~/.claude/scripts/board.mjs read [--channel <path>] [--label k=v] [--limit <n>] [--json] [--dry-run]
+       node ~/.claude/scripts/board.mjs register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json] [--dry-run]
+       node ~/.claude/scripts/board.mjs machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json] [--dry-run]
 
 Can also be invoked via the compatible shim: uv run python ~/.claude/scripts/board.py ...
 Board trouble never stops a seat: every command exits 0 and prints what went wrong.`;
@@ -277,6 +290,8 @@ function readDirectVercelToken() {
   const home = homedir();
   const candidates = [
     process.env.XDG_DATA_HOME ? join(process.env.XDG_DATA_HOME, "com.vercel.cli", "auth.json") : null,
+    process.env.APPDATA ? join(process.env.APPDATA, "com.vercel.cli", "Data", "auth.json") : null,
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "com.vercel.cli", "Data", "auth.json") : null,
     join(home, "Library", "Application Support", "com.vercel.cli", "auth.json"),
     join(home, ".local", "share", "com.vercel.cli", "auth.json"),
   ].filter(Boolean);
@@ -353,11 +368,12 @@ function vercelCliFetch(parsedUrl, init = {}) {
   if (hasBody) {
     args.push("--input", "-");
   }
-  const bin = process.env.AGENT_KIT_VERCEL_CLI?.trim() || "vercel";
+  const rawBin = process.env.AGENT_KIT_VERCEL_CLI?.trim() || "vercel";
+  const resolved = resolveCommandExec(rawBin) || { cmd: rawBin, prefixArgs: [] };
   return new Promise((resolvePromise, rejectPromise) => {
     const child = execFile(
-      bin,
-      args,
+      resolved.cmd,
+      [...resolved.prefixArgs, ...args],
       { timeout: 30_000, maxBuffer: 10 * 1024 * 1024, encoding: "utf8" },
       (err, stdout, stderr) => {
         const parsed = parseRawHttpResponse(stdout);
@@ -790,6 +806,13 @@ function parseArgs(rawArgv) {
     id: null,
     limit: 20,
     labels: {},
+    machine: null,
+    tier: null,
+    roots: [],
+    caps: [],
+    repo: null,
+    os: null,
+    cli: null,
   };
 
   for (let i = 0; i < rawArgv.length; i++) {
@@ -819,6 +842,20 @@ function parseArgs(rawArgv) {
       const kv = rawArgv[++i];
       const eq = kv.indexOf("=");
       if (eq > 0) opts.labels[kv.slice(0, eq)] = kv.slice(eq + 1);
+    } else if (a === "--machine" && i + 1 < rawArgv.length) {
+      opts.machine = rawArgv[++i];
+    } else if (a === "--tier" && i + 1 < rawArgv.length) {
+      opts.tier = rawArgv[++i];
+    } else if (a === "--root" && i + 1 < rawArgv.length) {
+      opts.roots.push(rawArgv[++i]);
+    } else if (a === "--cap" && i + 1 < rawArgv.length) {
+      opts.caps.push(rawArgv[++i]);
+    } else if (a === "--repo" && i + 1 < rawArgv.length) {
+      opts.repo = rawArgv[++i];
+    } else if (a === "--os" && i + 1 < rawArgv.length) {
+      opts.os = rawArgv[++i];
+    } else if (a === "--cli" && i + 1 < rawArgv.length) {
+      opts.cli = rawArgv[++i];
     } else {
       args.push(a);
     }
@@ -1487,27 +1524,363 @@ async function cmdRead(ctx) {
   }
 }
 
+async function findMachineThreads(b, channel, machineFilter = null) {
+  const wanted = machineFilter ? { kind: "machine", machine: machineFilter } : { kind: "machine" };
+  const res = await b.threads({ channel, label: wanted, limit: 100 });
+  const raw = Array.isArray(res?.threads) ? res.threads : [];
+  let matches = raw.filter((t) => rootMatchesLabels(t, wanted));
+  let truncated = false;
+  if (res?.older || raw.length >= 100) {
+    const scan = await scanChannelUnfiltered(
+      b,
+      channel,
+      (t) => rootMatchesLabels(t, wanted),
+      { maxPages: 20 },
+    );
+    truncated = scan.truncated;
+    const byId = new Map();
+    for (const t of [...scan.matched, ...matches]) {
+      const id = t?.message?.id;
+      if (id && !byId.has(id)) byId.set(id, t);
+    }
+    matches = [...byId.values()];
+  }
+  matches.sort((a, bThread) => {
+    const ta = a?.message?.createdAt || "";
+    const tb = bThread?.message?.createdAt || "";
+    if (ta === tb) return String(a?.message?.id || "").localeCompare(String(bThread?.message?.id || ""));
+    return isNewerTs(ta, tb) ? 1 : -1;
+  });
+  return { matches, truncated };
+}
+
+function logWarn(opts, msg) {
+  if (opts?.json) console.error(msg);
+  else console.log(msg);
+}
+
+async function cmdRegisterMachine(ctx) {
+  const { channel, opts, dry } = ctx;
+  let record;
+  let labels;
+  let text;
+  try {
+    record = collectMachineRecord({
+      machine: opts.machine,
+      tier: opts.tier,
+      roots: opts.roots,
+      caps: opts.caps,
+    });
+    labels = buildMachineLabels(record);
+    text = formatMachineCard(record);
+  } catch (err) {
+    const detail = errMsg(err);
+    if (opts.json) {
+      console.log(JSON.stringify({ action: "error", channel, error: detail }, null, 2));
+    } else {
+      console.log(`board: register-machine refused: ${detail}`);
+    }
+    return;
+  }
+
+  const profile = profileSlug(`machine/${record.machine}`);
+
+  if (dry) {
+    if (opts.json) {
+      console.log(JSON.stringify({ channel, profile, labels, record }, null, 2));
+      return;
+    }
+    const labelStr = Object.entries(labels)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(",");
+    console.log(`would upsert machine card in ${channel} --as ${profile} labels=${labelStr}`);
+    console.log(text);
+    return;
+  }
+
+  if (!process.env.BOARD_URL?.trim() && !process.env.BOARD_SCOPE?.trim()) {
+    const msg =
+      "register-machine requires BOARD_URL or BOARD_SCOPE so scheduled runs never publish machine inventory to an unintended board";
+    if (opts.json) {
+      console.log(JSON.stringify({ action: "error", channel, error: msg }, null, 2));
+    } else {
+      console.log(`board: ${msg}`);
+    }
+    return;
+  }
+
+  const b = await openBoard();
+  if (!b) return;
+  const client = b.as(profile);
+  const isOwnedCard = (t, me) => {
+    const m = t?.message;
+    if (m?.labels?.machine !== record.machine) return false;
+    // Verify author principal, actor, and profile via SDK `message.by` against `client.me()`.
+    // Reject cards missing `by` or authored by another principal/profile so foreign cards
+    // never block this host's heartbeat and are never edited or relabeled.
+    const by = m?.by;
+    if (!by || typeof by !== "object") return false;
+    if (by.profile !== profile) return false;
+    if (!me?.principal || !me?.actor) return false;
+    if (by.principal !== me.principal || by.actor !== me.actor) return false;
+    const parsedCard = parseMachineCard(m?.text);
+    if (parsedCard && parsedCard.machine !== record.machine) return false;
+    return true;
+  };
+  const updateOwnedCards = async (owned) => {
+    const primary = owned[owned.length - 1];
+    const primaryId = primary.message.id;
+    const { set, unset } = diffManagedMachineLabels(primary.message.labels, labels);
+    // Sequence edit BEFORE label so a failed edit never leaves stale card text with mutated labels.
+    const editOpts =
+      typeof primary.message.revision === "number" ? { revision: primary.message.revision } : undefined;
+    await (editOpts ? client.edit(primaryId, text, editOpts) : client.edit(primaryId, text));
+    await client.label(primaryId, unset.length ? { set, unset } : { set });
+
+    let archivedDuplicates = 0;
+    const archiveErrors = [];
+    if (owned.length > 1) {
+      const settled = await Promise.allSettled(
+        owned.slice(0, -1).map((dup) =>
+          client.label(dup.message.id, {
+            set: { kind: "machine_archived", status: "superseded" },
+          }),
+        ),
+      );
+      for (const r of settled) {
+        if (r.status === "fulfilled") archivedDuplicates += 1;
+        else archiveErrors.push(errMsg(r.reason));
+      }
+      if (archiveErrors.length) {
+        logWarn(opts, `board: could not archive ${archiveErrors.length} duplicate card(s): ${archiveErrors[0]}`);
+      }
+    }
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            action: "updated",
+            channel,
+            id: primaryId,
+            archived_duplicates: archivedDuplicates,
+            ...(archiveErrors.length ? { archive_errors: archiveErrors } : {}),
+            record,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(
+        `board: updated machine ${record.machine} on ${channel} (${record.repos.length} repos, id=${primaryId})`,
+      );
+    }
+  };
+
+  try {
+    const me = await client.me();
+    const { matches: existing, truncated } = await findMachineThreads(b, channel, record.machine);
+    const owned = existing.filter((t) => isOwnedCard(t, me));
+
+    if (owned.length) {
+      await updateOwnedCards(owned);
+      return;
+    }
+
+    // Refuse to create a new card whenever the scan was truncated and no owned card was found
+    // (even if unowned/foreign matches were present), since this host's card may lie past the scan cap.
+    if (truncated) {
+      const msg = `channel ${channel} scan was truncated; refusing to create a potentially duplicate card for ${record.machine}`;
+      if (opts.json) {
+        console.log(JSON.stringify({ action: "aborted", channel, error: msg }, null, 2));
+      } else {
+        console.log(`board: ${msg}`);
+      }
+      return;
+    }
+
+    const postId = `reg-${record.machine}`;
+    let msg;
+    try {
+      msg = await client.post(channel, { id: postId, text, labels, noSync: true });
+    } catch (postErr) {
+      const isDupId =
+        postErr?.code === "duplicate_id" ||
+        (postErr?.status === 409 && /duplicate_id/i.test(String(postErr?.message || "")));
+      if (!isDupId) throw postErr;
+      // Concurrent initial registration race (or prior card archived/deleted): re-read before acting.
+      const rescan = await findMachineThreads(b, channel, record.machine);
+      const rescanOwned = rescan.matches.filter((t) => isOwnedCard(t, me));
+      if (rescanOwned.length) {
+        await updateOwnedCards(rescanOwned);
+        return;
+      }
+      if (rescan.truncated) {
+        const msgText = `channel ${channel} scan was truncated after duplicate_id; refusing to create a duplicate card for ${record.machine}`;
+        if (opts.json) {
+          console.log(JSON.stringify({ action: "aborted", channel, error: msgText }, null, 2));
+        } else {
+          console.log(`board: ${msgText}`);
+        }
+        return;
+      }
+      // Prior card with `reg-<machine>` was archived or deleted; re-register with a minute-bucketed idempotency key.
+      const fallbackId = `reg-${record.machine}-${Math.floor(Date.now() / 60000)}`;
+      msg = await client.post(channel, { id: fallbackId, text, labels, noSync: true });
+    }
+    if (opts.json) {
+      console.log(JSON.stringify({ action: "registered", channel, id: msg.id, record }, null, 2));
+    } else {
+      console.log(
+        `board: registered machine ${record.machine} on ${channel} (${record.repos.length} repos, id=${msg.id})`,
+      );
+    }
+  } catch (err) {
+    const detail = errMsg(err);
+    if (opts.json) {
+      console.log(JSON.stringify({ action: "error", channel, error: detail }, null, 2));
+    } else {
+      console.log(`board: could not register machine ${record.machine} on ${channel}: ${detail}`);
+    }
+  }
+}
+
+async function cmdMachines(ctx) {
+  const { channel, opts, dry } = ctx;
+  const filters = {
+    repo: opts.repo,
+    caps: opts.caps,
+    os: opts.os,
+    cli: opts.cli,
+  };
+  if (dry) {
+    const parts = [];
+    if (filters.repo) parts.push(`--repo ${filters.repo}`);
+    for (const c of filters.caps) parts.push(`--cap ${c}`);
+    if (filters.os) parts.push(`--os ${filters.os}`);
+    if (filters.cli) parts.push(`--cli ${filters.cli}`);
+    console.log(`would read machines from ${channel}${parts.length ? ` ${parts.join(" ")}` : ""}`);
+    return;
+  }
+
+  const b = await openBoard();
+  if (!b) return;
+  try {
+    const { matches: threads, truncated } = await findMachineThreads(b, channel);
+    if (truncated) {
+      logWarn(opts, `board: warning — channel ${channel} scan was truncated; fleet list may be incomplete`);
+    }
+    const byMachine = new Map();
+    let skipped = 0;
+    for (const t of threads) {
+      const rec = parseMachineCard(t?.message?.text);
+      const labelMachine = t?.message?.labels?.machine;
+      if (!rec?.machine || (labelMachine && rec.machine !== labelMachine)) {
+        skipped += 1;
+        continue;
+      }
+      const prev = byMachine.get(rec.machine);
+      if (!prev || isNewerTs(rec.updated_at, prev.record.updated_at)) {
+        byMachine.set(rec.machine, { id: t.message.id, record: rec });
+      }
+    }
+    if (skipped > 0) {
+      logWarn(opts, `board: skipped ${skipped} malformed machine card(s) on ${channel}`);
+    }
+
+    const all = [...byMachine.values()]
+      .map(({ id, record }) => ({
+        ...record,
+        id,
+        freshness: computeFreshness(record.updated_at),
+      }))
+      .sort((a, bRec) => a.machine.localeCompare(bRec.machine));
+
+    const filtered = filterMachineRecords(all, filters);
+    if (opts.json) {
+      console.log(JSON.stringify({ channel, truncated, machines: filtered }, null, 2));
+      return;
+    }
+    if (!filtered.length) {
+      console.log(`board: no matching machines on ${channel}`);
+      return;
+    }
+    for (const m of filtered) {
+      const age =
+        m.freshness.ageMinutes === null
+          ? "unknown"
+          : m.freshness.ageMinutes < 60
+            ? `${m.freshness.ageMinutes}m ago`
+            : `${Math.round(m.freshness.ageMinutes / 60)}h ago`;
+      const caps = m.capabilities?.length ? ` caps=[${m.capabilities.join(",")}]` : "";
+      const clis = Object.keys(m.clis || {}).join(",");
+      let repoNote = `${m.repos.length} repos`;
+      if (opts.repo) {
+        const q = opts.repo.trim().toLowerCase().replace(/\.git$/, "");
+        const hit = m.repos.find((r) => {
+          const full = r.repo.toLowerCase();
+          return full === q || full.split("/").pop() === q;
+        });
+        if (hit) {
+          const where = hit.path ? ` @ ${hit.path}` : "";
+          repoNote = `${hit.repo}${where}${hit.branch ? ` [${hit.branch}]` : ""}`;
+        }
+      }
+      console.log(
+        `${m.machine} (${m.freshness.state}, ${age}) ${m.os}/${m.arch} ${m.tier} · ${repoNote} · clis=[${clis}]${caps}`,
+      );
+    }
+  } catch (err) {
+    const detail = errMsg(err);
+    if (opts.json) {
+      console.log(JSON.stringify({ channel, error: detail, machines: [] }, null, 2));
+    } else {
+      console.log(`board: could not read machines on ${channel}: ${detail}`);
+    }
+  }
+}
+
 export async function main(rawArgv = process.argv.slice(2)) {
   const { args, opts } = parseArgs(rawArgv);
   const sub = args[0];
-  if (!sub || !["checkin", "status", "checkout", "fetch-handoff", "read"].includes(sub)) {
+  if (
+    !sub ||
+    !["checkin", "status", "checkout", "fetch-handoff", "read", "register-machine", "machines"].includes(sub)
+  ) {
     console.log(USAGE);
     return;
   }
 
   const project = opts.project || projectNameFromCwd(process.cwd());
   const explicit = normalizeChannel(opts.channel);
-  const defaultChannel = `${channelSlug(project)}/status`;
+  const defaultChannel =
+    sub === "register-machine" || sub === "machines"
+      ? DEFAULT_FLEET_CHANNEL
+      : `${channelSlug(project)}/status`;
   const channel = explicit || defaultChannel;
 
-  if (!process.env.BOARD_URL?.trim() && !process.env.BOARD_SCOPE?.trim() && !opts.dry) {
-    console.log(
+  if (
+    sub !== "register-machine" &&
+    !process.env.BOARD_URL?.trim() &&
+    !process.env.BOARD_SCOPE?.trim() &&
+    !opts.dry
+  ) {
+    logWarn(
+      opts,
       "board: neither BOARD_URL nor BOARD_SCOPE is set; if the login has several teams, the post may be refused.",
     );
   }
 
   if (sub === "read") {
     await cmdRead({ channel, opts, dry: opts.dry });
+    return;
+  }
+  if (sub === "register-machine") {
+    await cmdRegisterMachine({ channel, opts, dry: opts.dry });
+    return;
+  }
+  if (sub === "machines") {
+    await cmdMachines({ channel, opts, dry: opts.dry });
     return;
   }
 

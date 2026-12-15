@@ -107,6 +107,51 @@ any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` p
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
 `~/.claude/settings.json` so every session reaches the right board.
 
+**Machine and repo registry (`fleet/machines`).** Each machine (macOS, Linux, or Windows)
+self-registers its local git repositories, linked worktrees, installed CLIs (`claude`,
+`agy`, `herdr`, `vercel`, `gh`, `docker`, `az`, `pwsh`), abstract Herdr peer labels, and
+optional capability tags (up to 10) onto a single durable root card in `fleet/machines`:
+
+```sh
+node ~/.claude/scripts/board.mjs register-machine
+node ~/.claude/scripts/board.mjs machines --repo acme-app
+node ~/.claude/scripts/board.mjs machines --cap office-lan --cap file-servers --json
+```
+
+`register-machine` edits the machine's card in place with zero heartbeat reply spam, budgets
+card size strictly under Board's 10,000-character limit, rejects `file://` remotes and
+UNC/network roots, strips URL credentials, aliases non-home root paths (`root#1/...`), and
+requires explicit `BOARD_URL` or `BOARD_SCOPE` for live runs so scheduled timers never publish
+inventory to an unintended board. Keep machine-specific roots (absolute or `~/...`) and
+abstract capability tags in untracked `~/.config/agent-kit/machine.json` (never commit secrets
+or internal share/UNC paths):
+
+```json
+{
+  "label": "office-win",
+  "tier": "workstation",
+  "roots": ["C:\\dev"],
+  "capabilities": ["office-lan", "file-servers"]
+}
+```
+
+Scheduled timers do **not** inherit `~/.claude/settings.json` env vars, so pass `BOARD_URL`
+(and `BOARD_TOKEN` on headless Windows hosts without `vercel login`) plus quoted absolute paths:
+
+- **macOS (`launchd`, every 15m):** set `ProgramArguments` to absolute paths such as
+  `["/opt/homebrew/bin/node", "/Users/<you>/.claude/scripts/board.mjs", "register-machine"]`
+  (`launchd` does not expand `~`) and set `BOARD_URL` inside `EnvironmentVariables`.
+- **Windows (`cmd.exe` + Task Scheduler):** copy `scripts\board.mjs` and
+  `scripts\machine-registry.mjs` to `%USERPROFILE%\.claude\scripts\`, copy
+  `scripts\board-runtime\package.json` and `scripts\board-runtime\package-lock.json` to
+  `%USERPROFILE%\.claude\lib\board\`, run `npm ci --omit=dev` inside
+  `%USERPROFILE%\.claude\lib\board`, set user env `BOARD_URL` (plus `BOARD_TOKEN` or
+  `vercel login`), and run from `cmd.exe`:
+  `schtasks /Create /SC MINUTE /MO 15 /TN "AgentKitMachineRegistry" /TR "\"C:\Program Files\nodejs\node.exe\" \"%USERPROFILE%\.claude\scripts\board.mjs\" register-machine"`.
+
+`board.mjs machines` computes freshness dynamically from `updated_at`: `online` (<= 30m),
+`stale` (<= 24h), or `offline` (> 24h).
+
 **CI hygiene defaults.** `charters/cos.md`, `charters/ops.md`, and `charters/review.md` carry
 default GitHub Actions guardrails for multi-seat repos: PR `concurrency` with
 `cancel-in-progress: true`, parallel test workers, `paths-ignore` for `docs/**` and
@@ -291,7 +336,7 @@ Small conversational work needs none of this: plain prompting is fine.
 | `~/.claude/rules/agent-kit-coordination.md` | The always-loaded coordination rule. Installer-owned and overwritten every run |
 | `~/.claude/rules/agent-kit-preferences.md` | The owner's working preferences, loaded beside it |
 | `~/.claude/commands/` | `/handoff`, `/ready`, `/exec-briefing`, `/review-pinned` |
-| `~/.claude/scripts/` | What a seat runs: `board.mjs` (direct `@vercel/board` SDK client) + `board.py` shim, `seat.py`, `briefing.py`, `fleet.py`, `landed.sh` (is every file of a branch landed?), and the ops scripts `compactions.py`, `first_turn.py`, `wt_audit.py`, each taking `--project` |
+| `~/.claude/scripts/` | What a seat runs: `board.mjs` (direct `@vercel/board` SDK client), `machine-registry.mjs` (cross-platform machine/repo discovery for `fleet/machines`), `board.py` shim, `seat.py`, `briefing.py`, `fleet.py`, `landed.sh` (is every file of a branch landed?), and the ops scripts `compactions.py`, `first_turn.py`, `wt_audit.py`, each taking `--project` |
 | `~/.claude/lib/board/` | Pinned `@vercel/board` runtime installed by `./install.sh` (cached by lockfile hash) |
 | `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f` (not `-n`/`--dry-run`), `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Strips quoted text and heredoc bodies, tracks `cd <safe-path> &&`, and anchors on git subcommands |
 | `~/.claude/hooks/after-compaction.mjs` | After a compaction, points the seat at its handoff and its role's charter |
@@ -343,7 +388,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-201 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+206 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

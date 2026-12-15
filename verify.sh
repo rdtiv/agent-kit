@@ -392,6 +392,20 @@ ln -s "$DIR/scripts/board.mjs" "$SCRATCH/board-link.mjs"
 BO=$(HOME="$SNH" node "$SCRATCH/board-link.mjs" read --channel demo/status --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'would read demo/status' \
   && ok "board.mjs runs when invoked via a symlink" || bad "symlink board.mjs: $BO"
+BO=$(cd "$SCRATCH" && HOME="$SNH" AGENT_KIT_SKIP_CLI_PROBE=1 AGENT_KIT_CAPS="" AGENT_KIT_REPO_ROOTS="" uv run --no-project --quiet python "$DIR/scripts/board.py" register-machine --machine office-win --tier workstation --cap office-lan --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would upsert machine card in fleet/machines --as machine/office-win' \
+  && printf '%s' "$BO" | grep -q 'cap_office_lan=1' \
+  && ok "board.py register-machine targets fleet/machines without requiring a seat" || bad "register-machine dry run: $BO"
+BO=$(cd "$SCRATCH" && HOME="$SNH" AGENT_KIT_SKIP_CLI_PROBE=1 uv run --no-project --quiet python "$DIR/scripts/board.py" machines --repo acme-app --cap office-lan --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would read machines from fleet/machines --repo acme-app --cap office-lan' \
+  && ok "board.py machines dry-run passes repo and capability filters" || bad "machines dry run: $BO"
+# Verify board.py machine commands never invoke Unix `ps` or `git` (Windows compatibility).
+NO_PS_BIN="$SCRATCH/no-ps-bin"; mkdir -p "$NO_PS_BIN"
+ln -sf "$(command -v node)" "$NO_PS_BIN/node"
+ln -sf "$(command -v python3)" "$NO_PS_BIN/python3"
+BO=$(cd "$SCRATCH" && HOME="$SNH" PATH="$NO_PS_BIN" AGENT_KIT_SKIP_CLI_PROBE=1 python3 "$DIR/scripts/board.py" machines --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would read machines from fleet/machines' \
+  && ok "board.py machines works without Unix ps or git on PATH" || bad "board.py without ps/git: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
@@ -887,6 +901,9 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   else
     bad "scripts/board-runtime did not reach the downstream repo"
   fi
+  DOWN_BO=$(HOME="$SNH" AGENT_KIT_SKIP_CLI_PROBE=1 node "$DOWN/.claude/scripts/board.mjs" machines --dry-run 2>&1)
+  printf '%s' "$DOWN_BO" | grep -q 'would read machines from fleet/machines' \
+    && ok "sync-repo delivered board.mjs + machine-registry.mjs runnable together" || bad "downstream board.mjs dry-run: $DOWN_BO"
 
   # A repo that tracks .claude/hooks/ gives every mission worktree its own copy.
   # --scan must count the repo once, and syncing INTO a worktree must be refused.
