@@ -580,6 +580,15 @@ if [ -f "$GITIGNORE" ] && grep -qE '^\.claude/\*[[:space:]]*$' "$GITIGNORE"; the
   else
     echo "  .claude/* is ignored, but agents/hooks/commands are whitelisted — OK"
   fi
+elif [ -f "$GITIGNORE" ] && grep -qE '^/?\.claude/?[[:space:]]*$' "$GITIGNORE"; then
+  # A directory-level ignore cannot be fixed with allow-lines: Git never looks
+  # inside an ignored directory, so nothing under it can be re-included.
+  dir_line="$(grep -nE '^/?\.claude/?[[:space:]]*$' "$GITIGNORE" | head -1)"
+  echo "  WARNING: .gitignore ignores the whole .claude directory (line ${dir_line%%:*}: ${dir_line#*:})."
+  echo "  Git cannot re-include files under an ignored directory, so every synced file stays untracked."
+  echo "  Replace it with .claude/* plus allow-lines: !.claude/agents/ !.claude/hooks/ !.claude/commands/"
+  echo "  !.claude/scripts/ !.claude/workflows/ !.claude/.agent-kit-version"
+  WARNINGS+=(".gitignore ignores the .claude directory itself (${dir_line#*:}); Git cannot re-include files under it — use .claude/* plus allow-lines")
 else
   echo "  no blanket .claude/* ignore found — OK"
 fi

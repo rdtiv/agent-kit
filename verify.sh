@@ -400,9 +400,11 @@ BO=$(cd "$SCRATCH" && HOME="$SNH" AGENT_KIT_SKIP_CLI_PROBE=1 uv run --no-project
 printf '%s' "$BO" | grep -q 'would read machines from fleet/machines --repo acme-app --cap office-lan' \
   && ok "board.py machines dry-run passes repo and capability filters" || bad "machines dry run: $BO"
 # Verify board.py machine commands never invoke Unix `ps` or `git` (Windows compatibility).
+# Link the real executables, not what PATH finds first: version-manager shims
+# (pyenv, asdf, mise, volta) are often scripts that need bash, which is not here.
 NO_PS_BIN="$SCRATCH/no-ps-bin"; mkdir -p "$NO_PS_BIN"
-ln -sf "$(command -v node)" "$NO_PS_BIN/node"
-ln -sf "$(command -v python3)" "$NO_PS_BIN/python3"
+ln -sf "$(node -p 'process.execPath')" "$NO_PS_BIN/node"
+ln -sf "$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" "$NO_PS_BIN/python3"
 BO=$(cd "$SCRATCH" && HOME="$SNH" PATH="$NO_PS_BIN" AGENT_KIT_SKIP_CLI_PROBE=1 python3 "$DIR/scripts/board.py" machines --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'would read machines from fleet/machines' \
   && ok "board.py machines works without Unix ps or git on PATH" || bad "board.py without ps/git: $BO"
@@ -972,6 +974,24 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   grep -q 'agent-kit-version' "$SCRATCH/gi.log" \
     && ok ".gitignore check flags the missing provenance-stamp whitelist" \
     || bad ".gitignore check ignores the provenance stamp (it would go untracked)"
+
+  # A directory-level ignore (.claude/, /.claude/, .claude) cannot be whitelisted
+  # out of, so it must warn rather than pass as "no blanket ignore found".
+  gi_missed=""
+  for gi_line in '.claude/' '/.claude/' '.claude'; do
+    printf 'node_modules/\n%s\n' "$gi_line" > "$DOWN/.gitignore"
+    bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gidir.log" 2>&1
+    grep -q 'Git cannot re-include files under an ignored directory' "$SCRATCH/gidir.log" \
+      || gi_missed="$gi_missed $gi_line"
+  done
+  [ -z "$gi_missed" ] \
+    && ok ".gitignore check warns on a directory-level .claude ignore (.claude/, /.claude/, .claude)" \
+    || bad ".gitignore check missed directory-level ignore:$gi_missed"
+  printf '.claude/*\n!.claude/agents/\n' > "$DOWN/.gitignore"
+  bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gidir.log" 2>&1
+  grep -q 'Git cannot re-include' "$SCRATCH/gidir.log" \
+    && bad ".gitignore check wrongly calls .claude/* a directory-level ignore" \
+    || ok ".gitignore check does not mistake .claude/* for a directory-level ignore"
 else
   bad "sync-repo.sh missing"
 fi
