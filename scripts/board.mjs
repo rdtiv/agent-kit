@@ -59,6 +59,7 @@ const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>
        node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--force] [--stdout] [--dry-run]
        node ~/.claude/scripts/board.mjs inbox [--seat <name>] [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs read [--channel <path>] [--label k=v] [--limit <n>] [--json] [--dry-run]
+       node ~/.claude/scripts/board.mjs sweep [--channel <path>] [--older-than <dur>] [--done-older-than <dur>] [--include-cos] [--apply] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json] [--dry-run]
 
@@ -259,6 +260,112 @@ export function parseDurationMs(raw) {
   const ms = Math.round(n * mult);
   if (ms <= 0 || ms > 24 * 3_600_000) return null;
   return ms;
+}
+
+const DEFAULT_SWEEP_OLDER_THAN = "7d";
+const DEFAULT_SWEEP_DONE_OLDER_THAN = "24h";
+const MAX_SWEEP_AGE_MS = 365 * 24 * 3_600_000;
+
+export function parseAgeDurationMs(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  const m = /^(\d+(?:\.\d+)?)(s|m|h|d)$/.exec(s);
+  if (!m) return null;
+  const n = Number.parseFloat(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2];
+  const mult = unit === "s" ? 1000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
+  const ms = Math.round(n * mult);
+  if (ms <= 0 || ms > MAX_SWEEP_AGE_MS) return null;
+  return ms;
+}
+
+export function isCosSeatName(seat) {
+  const s = String(seat || "").trim().toLowerCase();
+  return s === "cos" || s.endsWith("-cos");
+}
+
+function parseIsoMs(raw) {
+  if (!raw || typeof raw !== "string") return 0;
+  const t = Date.parse(raw);
+  return Number.isFinite(t) && t > 0 ? t : 0;
+}
+
+export function resolveThreadActivityMs(thread) {
+  const root = thread?.message;
+  const last = thread?.last;
+  return Math.max(
+    parseIsoMs(root?.editedAt),
+    parseIsoMs(root?.createdAt),
+    parseIsoMs(last?.editedAt),
+    parseIsoMs(last?.createdAt),
+  );
+}
+
+function formatAgeCompact(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "unknown";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${Math.max(1, mins)}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.floor(hrs / 24)}d`;
+}
+
+export function evaluateSweepCandidates(
+  threads,
+  {
+    olderThanMs = 7 * 86_400_000,
+    doneOlderThanMs = 86_400_000,
+    includeCos = false,
+    nowMs = Date.now(),
+  } = {},
+) {
+  const candidates = [];
+  const protectedCos = [];
+  const kept = [];
+  const skippedUnknownAge = [];
+
+  for (const t of Array.isArray(threads) ? threads : []) {
+    if (!isOpenSeatThread(t)) continue;
+    const root = t.message;
+    const labels = root.labels || {};
+    const seat = String(labels.seat || "").trim();
+    const state = String(labels.state || "working").trim().toLowerCase();
+    const activityMs = resolveThreadActivityMs(t);
+    if (activityMs <= 0) {
+      skippedUnknownAge.push({ id: root.id, seat, state });
+      continue;
+    }
+    const ageMs = nowMs - activityMs;
+    const thresholdMs = state === "done" ? doneOlderThanMs : olderThanMs;
+    const entry = {
+      id: root.id,
+      seat,
+      state,
+      machine: String(labels.machine || "").trim(),
+      branch: String(labels.branch || "").trim(),
+      activityAt: new Date(activityMs).toISOString(),
+      activityMs,
+      ageMs,
+      age: formatAgeCompact(ageMs),
+      thresholdMs,
+      reason: state === "done" ? "done_expired" : "inactive_expired",
+    };
+
+    if (ageMs <= thresholdMs) {
+      kept.push(entry);
+      continue;
+    }
+    if (!includeCos && isCosSeatName(seat)) {
+      protectedCos.push(entry);
+      continue;
+    }
+    candidates.push(entry);
+  }
+
+  candidates.sort((a, b) => a.activityMs - b.activityMs || String(a.id).localeCompare(String(b.id)));
+  protectedCos.sort((a, b) => a.activityMs - b.activityMs || String(a.id).localeCompare(String(b.id)));
+  kept.sort((a, b) => b.activityMs - a.activityMs || String(a.id).localeCompare(String(b.id)));
+  return { candidates, protectedCos, kept, skippedUnknownAge };
 }
 
 function resolveBoardModulePath() {
@@ -652,10 +759,14 @@ async function rollOverToFreshCard(client, channel, seat, me, earlier, scan, pos
 
 function isOpenSeatThread(t, seat) {
   const root = t?.message;
-  if (!root?.id) return false;
+  if (!root?.id || root.deleted) return false;
   const labels = root.labels || {};
-  if (seat && labels.seat !== seat) return false;
-  return labels.closed !== "true" && labels.state !== "off";
+  const seatLabel = String(labels.seat || "").trim();
+  if (!seatLabel) return false;
+  if (seat && seatLabel !== seat) return false;
+  const closed = String(labels.closed || "").trim().toLowerCase();
+  const state = String(labels.state || "").trim().toLowerCase();
+  return closed !== "true" && state !== "off" && state !== "closed";
 }
 
 function rootMatchesLabels(t, wantedLabels) {
@@ -881,6 +992,10 @@ function parseArgs(rawArgv) {
     wait: null,
     after: null,
     markRead: null,
+    olderThan: null,
+    doneOlderThan: null,
+    includeCos: false,
+    apply: false,
   };
 
   for (let i = 0; i < rawArgv.length; i++) {
@@ -897,6 +1012,10 @@ function parseArgs(rawArgv) {
       opts.stdout = true;
     } else if (a === "--unread") {
       opts.unread = true;
+    } else if (a === "--include-cos") {
+      opts.includeCos = true;
+    } else if (a === "--apply") {
+      opts.apply = true;
     } else if (a === "--channel" && i + 1 < rawArgv.length) {
       opts.channel = rawArgv[++i];
     } else if (a === "--seat" && i + 1 < rawArgv.length) {
@@ -939,6 +1058,12 @@ function parseArgs(rawArgv) {
     } else if (a === "--mark-read") {
       if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.markRead = rawArgv[++i];
       else opts.flagError = "--mark-read requires a thread or message ID";
+    } else if (a === "--older-than") {
+      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.olderThan = rawArgv[++i];
+      else opts.flagError = "--older-than requires a duration (e.g. 7d, 48h)";
+    } else if (a === "--done-older-than") {
+      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.doneOlderThan = rawArgv[++i];
+      else opts.flagError = "--done-older-than requires a duration (e.g. 24h, 12h)";
     } else {
       args.push(a);
     }
@@ -1899,6 +2024,214 @@ async function cmdRead(ctx) {
   }
 }
 
+async function cmdSweep(ctx) {
+  const { channel, opts, dry } = ctx;
+  const fail = (msg) => {
+    if (opts.json) {
+      console.log(JSON.stringify({ channel, error: msg }, null, 2));
+    } else {
+      console.log(`board: ${msg}`);
+    }
+  };
+
+  if (opts.flagError) {
+    fail(opts.flagError);
+    return;
+  }
+
+  const olderThanRaw = opts.olderThan ?? DEFAULT_SWEEP_OLDER_THAN;
+  const olderThanMs = parseAgeDurationMs(olderThanRaw);
+  if (olderThanMs === null) {
+    fail(`invalid --older-than "${olderThanRaw}" (use e.g. 48h, 7d, 30m; max 365d)`);
+    return;
+  }
+
+  let doneOlderThanRaw = opts.doneOlderThan ?? DEFAULT_SWEEP_DONE_OLDER_THAN;
+  let doneOlderThanMs = parseAgeDurationMs(doneOlderThanRaw);
+  if (doneOlderThanMs === null) {
+    fail(`invalid --done-older-than "${doneOlderThanRaw}" (use e.g. 24h, 12h, 2d; max 365d)`);
+    return;
+  }
+  if (opts.doneOlderThan === null && doneOlderThanMs > olderThanMs) {
+    doneOlderThanMs = olderThanMs;
+    doneOlderThanRaw = olderThanRaw;
+  }
+
+  if (dry) {
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            channel,
+            mode: "dry-run",
+            applyRequested: Boolean(opts.apply),
+            olderThan: olderThanRaw,
+            doneOlderThan: doneOlderThanRaw,
+            includeCos: Boolean(opts.includeCos),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      const modeNote = opts.apply ? "preview (--dry-run overrides --apply)" : "preview";
+      console.log(
+        `would sweep ${channel} (${modeNote}; older-than=${olderThanRaw}, done-older-than=${doneOlderThanRaw}, include-cos=${Boolean(opts.includeCos)})`,
+      );
+    }
+    return;
+  }
+
+  const b = await openBoard();
+  if (!b) return;
+
+  try {
+    const { matched, truncated } = await scanChannelUnfiltered(
+      b,
+      channel,
+      (t) => isOpenSeatThread(t),
+      { maxPages: 20 },
+    );
+
+    const { candidates, protectedCos, kept, skippedUnknownAge } = evaluateSweepCandidates(matched, {
+      olderThanMs,
+      doneOlderThanMs,
+      includeCos: Boolean(opts.includeCos),
+    });
+
+    if (!opts.apply) {
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              channel,
+              mode: "preview",
+              olderThan: olderThanRaw,
+              doneOlderThan: doneOlderThanRaw,
+              includeCos: Boolean(opts.includeCos),
+              truncated,
+              scannedOpen: matched.length,
+              candidates,
+              protectedCos,
+              keptCount: kept.length,
+              skippedUnknownAge,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      if (!candidates.length) {
+        const extra = [];
+        if (protectedCos.length) {
+          extra.push(`${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`);
+        }
+        if (truncated) extra.push("scan truncated at page cap");
+        const suffix = extra.length ? `; ${extra.join("; ")}` : "";
+        console.log(
+          `board: sweep ${channel} (preview) — 0 inactive seat threads to close (${kept.length} active${suffix})`,
+        );
+        return;
+      }
+
+      console.log(
+        `board: sweep ${channel} (preview; older-than=${olderThanRaw}, done-older-than=${doneOlderThanRaw}) — ${candidates.length} candidate(s), ${kept.length} active:`,
+      );
+      for (const c of candidates) {
+        const where = c.machine ? `, ${c.machine}` : "";
+        console.log(`  [preview] ${c.seat} (${c.state}, idle ${c.age}${where}) · ${c.id}`);
+      }
+      if (protectedCos.length) {
+        console.log(
+          `  protected CoS (pass --include-cos to include): ${protectedCos.map((c) => `${c.seat} (${c.state}, idle ${c.age})`).join(", ")}`,
+        );
+      }
+      if (truncated) {
+        console.log("  note: channel scan stopped at the 20-page limit; older threads may remain.");
+      }
+      console.log(`Run again with --apply to close ${candidates.length} inactive seat thread(s).`);
+      return;
+    }
+
+    const actorName = opts.seat ? profileSlug(opts.seat) : "ops";
+    const actorClient = b.as(actorName);
+    const closed = [];
+    const failed = [];
+
+    for (const c of candidates) {
+      try {
+        await b.label(c.id, { set: { state: "off", closed: "true" } });
+        let replyWarning = null;
+        try {
+          await actorClient.reply(c.id, {
+            text: `[${actorName}] swept inactive seat ${c.seat} (${c.state}, idle ${c.age}) · marked state=off, closed=true`,
+          });
+        } catch (rErr) {
+          replyWarning = errMsg(rErr);
+        }
+        closed.push(replyWarning ? { ...c, replyWarning } : c);
+      } catch (err) {
+        failed.push({ ...c, error: errMsg(err) });
+      }
+    }
+
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            channel,
+            mode: "apply",
+            olderThan: olderThanRaw,
+            doneOlderThan: doneOlderThanRaw,
+            includeCos: Boolean(opts.includeCos),
+            truncated,
+            scannedOpen: matched.length,
+            closed,
+            failed,
+            protectedCos,
+            keptCount: kept.length,
+            skippedUnknownAge,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (!closed.length && !failed.length) {
+      const cosNote = protectedCos.length
+        ? `; ${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`
+        : "";
+      console.log(`board: sweep ${channel} — nothing to close (${kept.length} active${cosNote})`);
+      return;
+    }
+
+    console.log(
+      `board: sweep ${channel} — closed ${closed.length} thread(s)${failed.length ? `, ${failed.length} failed` : ""} (${kept.length} active remaining):`,
+    );
+    for (const c of closed) {
+      const warn = c.replyWarning ? ` (audit reply failed: ${c.replyWarning})` : "";
+      console.log(`  [closed] ${c.seat} (${c.state}, idle ${c.age}) · ${c.id}${warn}`);
+    }
+    for (const f of failed) {
+      console.log(`  [failed] ${f.seat} · ${f.id}: ${f.error}`);
+    }
+    if (protectedCos.length) {
+      console.log(
+        `  protected CoS (pass --include-cos to include): ${protectedCos.map((c) => `${c.seat} (${c.state}, idle ${c.age})`).join(", ")}`,
+      );
+    }
+    if (truncated) {
+      console.log("  note: channel scan stopped at the 20-page limit; re-run to sweep older pages.");
+    }
+  } catch (err) {
+    fail(`could not sweep ${channel}: ${errMsg(err)}`);
+  }
+}
+
 async function findMachineThreads(b, channel, machineFilter = null) {
   const wanted = machineFilter ? { kind: "machine", machine: machineFilter } : { kind: "machine" };
   const res = await b.threads({ channel, label: wanted, limit: 100 });
@@ -2227,6 +2560,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
       "fetch-handoff",
       "inbox",
       "read",
+      "sweep",
       "register-machine",
       "machines",
     ].includes(sub)
@@ -2257,6 +2591,10 @@ export async function main(rawArgv = process.argv.slice(2)) {
 
   if (sub === "read") {
     await cmdRead({ channel, opts, dry: opts.dry });
+    return;
+  }
+  if (sub === "sweep") {
+    await cmdSweep({ channel, opts, dry: opts.dry });
     return;
   }
   if (sub === "register-machine") {

@@ -11,6 +11,7 @@ Usage: uv run python ~/.claude/scripts/board.py checkin
        uv run python ~/.claude/scripts/board.py fetch-handoff [--force] [--stdout]
        uv run python ~/.claude/scripts/board.py inbox [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json]
        uv run python ~/.claude/scripts/board.py read [--channel <path>] [--label k=v] [--limit <n>] [--json]
+       uv run python ~/.claude/scripts/board.py sweep [--channel <path>] [--older-than <dur>] [--done-older-than <dur>] [--include-cos] [--apply] [--json]
        uv run python ~/.claude/scripts/board.py register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json]
        uv run python ~/.claude/scripts/board.py machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json]
 
@@ -36,10 +37,11 @@ COMMANDS = {
     "fetch-handoff",
     "inbox",
     "read",
+    "sweep",
     "register-machine",
     "machines",
 }
-NON_SEAT_COMMANDS = {"read", "register-machine", "machines"}
+NON_SEAT_COMMANDS = {"read", "sweep", "register-machine", "machines"}
 VALUE_FLAGS = {
     "--channel",
     "--seat",
@@ -59,6 +61,8 @@ VALUE_FLAGS = {
     "--wait",
     "--after",
     "--mark-read",
+    "--older-than",
+    "--done-older-than",
 }
 
 

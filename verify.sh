@@ -420,6 +420,12 @@ printf '%s' "$BO" | grep -q 'would read unread inbox --as app-cos' \
 BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" inbox --seat app-cos --wait 30m --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'would wait 30m on inbox --as app-cos' \
   && ok "board.py inbox --wait dry-run passes duration" || bad "inbox --wait dry run: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" uv run --no-project --quiet python "$DIR/scripts/board.py" sweep --older-than 7d --done-older-than 24h --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'would sweep my-repo/status (preview; older-than=7d, done-older-than=24h, include-cos=false)' \
+  && ok "board.py sweep dry-run targets <repo>/status without requiring a seat" || bad "sweep dry run: $BO"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" node "$DIR/scripts/board.mjs" sweep --apply --include-cos --dry-run 2>&1)
+printf '%s' "$BO" | grep -q 'dry-run overrides --apply' && printf '%s' "$BO" | grep -q 'include-cos=true' \
+  && ok "board.mjs sweep --dry-run overrides --apply safely" || bad "sweep apply dry-run: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"
