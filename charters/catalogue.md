@@ -27,20 +27,22 @@ cos chooses a team from here and changes it as the work changes.
 
 | Role | Seat name | Started with |
 |---|---|---|
-| cos | `<project>-cos` | `claude --agent cos -n <project>-cos` |
-| dev | `<project>-dev`, `-dev2`… | `claude --agent dev -n <project>-dev2` |
-| review | `<project>-review` | `claude --agent review -n <project>-review` |
-| lead | `<project>-ux`, `-prompts`, `-copy` | `claude --agent lead -n <project>-ux` |
-| architect | `<project>-arch` | `claude --agent architect -n <project>-arch` |
-| researcher | `<project>-research` | `claude --agent researcher -n <project>-research` |
-| docs | `<project>-docs` | `claude --agent docs -n <project>-docs` |
-| analyst | `<project>-analyst` | `claude --agent analyst -n <project>-analyst` |
-| ops | `ops` | `claude --agent ops -n ops` |
+| cos | `<XX>-cos` | `cos` (or `claude --agent cos -n <project>-cos`) |
+| dev | `<XX>-dev`, `-dev2`… | `seat dev` / `seat dev2` (or `claude --agent dev -n <project>-dev2`) |
+| review | `<XX>-review` | `seat review` (or `claude --agent review -n <project>-review`) |
+| lead | `<XX>-ux`, `-prompts`, `-copy` | `seat ux` / `seat prompts` / `seat copy` |
+| architect | `<XX>-arch` | `seat arch` (or `claude --agent architect -n <project>-arch`) |
+| researcher | `<XX>-research` | `seat research` (or `claude --agent researcher -n <project>-research`) |
+| docs | `<XX>-docs` | `seat docs` (or `claude --agent docs -n <project>-docs`) |
+| analyst | `<XX>-analyst` | `seat analyst` (or `claude --agent analyst -n <project>-analyst`) |
+| ops | `ops` | `seat ops` (or `claude --agent ops -n ops`) |
 
-A project sets its default role in `.claude/settings.json`: `"agent": "cos"`, or `"analyst"` in an analysis repository.
+`./install.sh` installs `scripts/seat-launch.mjs` into `~/.claude/scripts/` and `cos`/`seat` shims in `~/.local/bin`. Running `cos` in a repository resolves `<XX>-cos` (reusing an existing local `<XX>-cos` handoff or open Board thread on this machine if present, otherwise deriving two-letter initials from the main checkout name, or taking an explicit prefix such as `cos ap`) and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` on launch (with `--channel agent-kit/status` on both Board calls for `ops`). Pass `--no-prime` for a blank prompt or `--dry-run` to print the command without launching.
+
+A project may also set its default role in `.claude/settings.json`: `"agent": "cos"`, or `"analyst"` in an analysis repository.
 Then plain `claude` in that repo starts the role, and its handoff and briefing use the name `<project>-<role>` (`ops`
 for the ops seat) unless `-n` gives another. Claude Code's own session name stays its default, so a seat that
-peers message is started with `-n` or renamed with `/rename`. A second seat of the same role always needs its own `-n`, such as `<project>-dev2`.
+peers message is started with `cos`/`seat`, `-n`, or `/rename`. A second seat of the same role always needs its own name, such as `seat dev2` or `-n <project>-dev2`.
 
 ## Not seats
 

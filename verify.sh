@@ -400,9 +400,11 @@ BO=$(cd "$SCRATCH" && HOME="$SNH" AGENT_KIT_SKIP_CLI_PROBE=1 uv run --no-project
 printf '%s' "$BO" | grep -q 'would read machines from fleet/machines --repo acme-app --cap office-lan' \
   && ok "board.py machines dry-run passes repo and capability filters" || bad "machines dry run: $BO"
 # Verify board.py machine commands never invoke Unix `ps` or `git` (Windows compatibility).
+# Link the real executables, not what PATH finds first: version-manager shims
+# (pyenv, asdf, mise, volta) are often scripts that need bash, which is not here.
 NO_PS_BIN="$SCRATCH/no-ps-bin"; mkdir -p "$NO_PS_BIN"
-ln -sf "$(command -v node)" "$NO_PS_BIN/node"
-ln -sf "$(command -v python3)" "$NO_PS_BIN/python3"
+ln -sf "$(node -p 'process.execPath')" "$NO_PS_BIN/node"
+ln -sf "$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" "$NO_PS_BIN/python3"
 BO=$(cd "$SCRATCH" && HOME="$SNH" PATH="$NO_PS_BIN" AGENT_KIT_SKIP_CLI_PROBE=1 python3 "$DIR/scripts/board.py" machines --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'would read machines from fleet/machines' \
   && ok "board.py machines works without Unix ps or git on PATH" || bad "board.py without ps/git: $BO"
@@ -972,8 +974,202 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   grep -q 'agent-kit-version' "$SCRATCH/gi.log" \
     && ok ".gitignore check flags the missing provenance-stamp whitelist" \
     || bad ".gitignore check ignores the provenance stamp (it would go untracked)"
+
+  # A directory-level ignore (.claude/, /.claude/, .claude) cannot be whitelisted
+  # out of, so it must warn rather than pass as "no blanket ignore found".
+  gi_missed=""
+  for gi_line in '.claude/' '/.claude/' '.claude'; do
+    printf 'node_modules/\n%s\n' "$gi_line" > "$DOWN/.gitignore"
+    bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gidir.log" 2>&1
+    grep -q 'Git cannot re-include files under an ignored directory' "$SCRATCH/gidir.log" \
+      || gi_missed="$gi_missed $gi_line"
+  done
+  [ -z "$gi_missed" ] \
+    && ok ".gitignore check warns on a directory-level .claude ignore (.claude/, /.claude/, .claude)" \
+    || bad ".gitignore check missed directory-level ignore:$gi_missed"
+  printf '.claude/*\n!.claude/agents/\n' > "$DOWN/.gitignore"
+  bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/gidir.log" 2>&1
+  grep -q 'Git cannot re-include' "$SCRATCH/gidir.log" \
+    && bad ".gitignore check wrongly calls .claude/* a directory-level ignore" \
+    || ok ".gitignore check does not mistake .claude/* for a directory-level ignore"
+  printf '.claude/*\n!.claude/agents/\n.claude/\n' > "$DOWN/.gitignore"
+  bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/giboth.log" 2>&1
+  grep -q 'Git cannot re-include' "$SCRATCH/giboth.log" \
+    && ok ".gitignore check still flags .claude/ even when .claude/* also appears" \
+    || bad ".gitignore check let .claude/* mask a later .claude/ ignore"
+  printf '.claude/\n!.claude/\n.claude/*\n!.claude/agents/\n# !.claude/scripts/\n' > "$DOWN/.gitignore"
+  bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/girescue.log" 2>&1
+  if ! grep -q 'Git cannot re-include' "$SCRATCH/girescue.log" && grep -q '!.claude/scripts/' "$SCRATCH/girescue.log"; then
+    ok ".gitignore check honors later !.claude/ rescue and rejects commented allow-lines"
+  else
+    bad ".gitignore check mishandled !.claude/ rescue or commented allow-lines"
+  fi
 else
   bad "sync-repo.sh missing"
+fi
+
+# ---------------------------------------------------------------------------
+section "seat-launch.mjs and ~/.local/bin/{cos,seat} launchers"
+# ---------------------------------------------------------------------------
+SL_HOME="$SCRATCH/sl-home"; mkdir -p "$SL_HOME/.local/bin"
+# Pre-seed an operator-owned `cos` binary and a dangling symlink for `seat`
+# to confirm install.sh never clobbers operator files or follows symlinks.
+printf '#!/usr/bin/env bash\necho operator-cos\n' > "$SL_HOME/.local/bin/cos"
+chmod +x "$SL_HOME/.local/bin/cos"
+ln -s "$SCRATCH/does-not-exist-target" "$SL_HOME/.local/bin/seat"
+HOME="$SL_HOME" AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 bash "$DIR/install.sh" > "$SCRATCH/sl-install.log" 2>&1
+sl_rc=$?
+[ "$sl_rc" -eq 0 ] \
+  && ok "install.sh exits 0 when ~/.local/bin has operator collisions" \
+  || bad "install.sh failed on ~/.local/bin collision (exit $sl_rc)"
+grep -q 'operator-cos' "$SL_HOME/.local/bin/cos" \
+  && ok "install.sh leaves non-agent-kit-owned ~/.local/bin/cos untouched" \
+  || bad "install.sh overwrote operator-owned ~/.local/bin/cos"
+[ -L "$SL_HOME/.local/bin/seat" ] && [ ! -e "$SCRATCH/does-not-exist-target" ] \
+  && ! grep -q 'seat launchers installed to ~/.local/bin' "$SCRATCH/sl-install.log" \
+  && ok "install.sh skips dangling symlink without creating target or claiming install" \
+  || bad "install.sh mishandled dangling symlink in ~/.local/bin"
+
+# Symlink pointing to a file that carries `# agent-kit-owned` must also be left untouched.
+SL_MARKED="$SCRATCH/marked-target.sh"
+printf '#!/usr/bin/env bash\n# agent-kit-owned\necho sentinel\n' > "$SL_MARKED"
+SL_HOME_SYM="$SCRATCH/sl-home-sym"; mkdir -p "$SL_HOME_SYM/.local/bin"
+ln -s "$SL_MARKED" "$SL_HOME_SYM/.local/bin/cos"
+mkdir -p "$SL_HOME_SYM/.local/bin/seat"
+HOME="$SL_HOME_SYM" AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 bash "$DIR/install.sh" > "$SCRATCH/sl-sym.log" 2>&1 \
+  && [ -L "$SL_HOME_SYM/.local/bin/cos" ] && grep -q 'sentinel' "$SL_MARKED" && [ -d "$SL_HOME_SYM/.local/bin/seat" ] \
+  && ok "install.sh skips symlink-to-marked-file and directory collisions safely" \
+  || bad "install.sh altered symlink target or directory in ~/.local/bin"
+
+# Fresh HOME install creates both executable shims cleanly.
+SL_HOME2="$SCRATCH/sl-home2"; mkdir -p "$SL_HOME2"
+HOME="$SL_HOME2" AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 bash "$DIR/install.sh" > "$SCRATCH/sl-install2.log" 2>&1 \
+  && [ -x "$SL_HOME2/.local/bin/cos" ] && [ -x "$SL_HOME2/.local/bin/seat" ] \
+  && [ "$(sed -n '2p' "$SL_HOME2/.local/bin/cos")" = "# agent-kit-owned" ] \
+  && [ "$(sed -n '2p' "$SL_HOME2/.local/bin/seat")" = "# agent-kit-owned" ] \
+  && ok "fresh install creates executable agent-kit-owned ~/.local/bin/{cos,seat}" \
+  || bad "fresh install missing or malformed ~/.local/bin/{cos,seat}"
+
+# Deterministic git fixture isolated from user global git config / hooks / signing.
+SL_REPO="$SCRATCH/acme-portal"; mkdir -p "$SL_REPO"
+SL_WT="$SL_REPO/.claude/worktrees/wt-feature"
+(
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git -C "$SL_REPO" init -q -b main \
+    && git -C "$SL_REPO" config user.email "test@example.com" \
+    && git -C "$SL_REPO" config user.name "Test" \
+    && git -C "$SL_REPO" config commit.gpgsign false \
+    && touch "$SL_REPO/README.md" \
+    && git -C "$SL_REPO" add README.md \
+    && git -C "$SL_REPO" commit -q -m init \
+    && git -C "$SL_REPO" worktree add -q -b feat/test "$SL_WT"
+) && ok "seat-launch deterministic git worktree fixture created" \
+  || bad "seat-launch git fixture creation failed"
+
+SL_OUT=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --dry-run --json)
+node -e '
+  const p = JSON.parse(process.argv[1]);
+  if (
+    p.seat !== "ap-cos" ||
+    p.role !== "cos" ||
+    p.project !== "acme-portal" ||
+    !p.prime ||
+    !p.prime.includes("`uv run python ~/.claude/scripts/board.py checkin`") ||
+    !p.prime.includes("`uv run python ~/.claude/scripts/board.py fetch-handoff`") ||
+    !p.prime.includes("`uv run python ~/.claude/scripts/board.py inbox --unread`")
+  ) process.exit(1);
+' "$SL_OUT" \
+  && ok "cos derives two-letter XX-cos (ap-cos) and emits exact startup commands" \
+  || bad "cos derivation/prime failed: $SL_OUT"
+
+SL_WT_OUT=$(cd "$SL_WT" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" dev10 --dry-run --json)
+node -e '
+  const p = JSON.parse(process.argv[1]);
+  if (p.seat !== "ap-dev10" || p.role !== "dev" || p.project !== "acme-portal") process.exit(1);
+' "$SL_WT_OUT" \
+  && ok "seat dev10 inside a worktree resolves main project and double-digit slot (ap-dev10)" \
+  || bad "worktree seat dev10 failed: $SL_WT_OUT"
+
+# Nested `--` flattened stems are skipped; hyphenated prefix, mixed-case, and board-only JSON reuse work.
+mkdir -p "$SL_HOME2/dev/handoffs/acme-portal/board"
+printf '# nested\n' > "$SL_HOME2/dev/handoffs/acme-portal/org--cos.md"
+printf '{"seat":"Acme-cos","channel":"acme-portal/status"}\n' > "$SL_HOME2/dev/handoffs/acme-portal/board/acme-cos.json"
+SL_BOARD_REUSE=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --dry-run --json)
+SL_BOARD_INHERIT=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" review --dry-run --json)
+node -e '
+  const a = JSON.parse(process.argv[1]);
+  const b = JSON.parse(process.argv[2]);
+  if (a.seat !== "Acme-cos" || a.source !== "existing-seat" || b.seat !== "Acme-review" || b.source !== "existing-cos-prefix") process.exit(1);
+' "$SL_BOARD_REUSE" "$SL_BOARD_INHERIT" \
+  && ok "launcher skips org--cos, preserves mixed-case Board JSON seat (Acme-cos), and inherits prefix" \
+  || bad "board JSON / mixed-case reuse failed: $SL_BOARD_REUSE / $SL_BOARD_INHERIT"
+
+# Hyphenated non-cos handoff (`acme-portal-dev.md`) inherits `acme-portal` prefix via lastIndexOf('-').
+rm -rf "$SL_HOME2/dev/handoffs/acme-portal"
+mkdir -p "$SL_HOME2/dev/handoffs/acme-portal"
+printf '# dev handoff\n' > "$SL_HOME2/dev/handoffs/acme-portal/acme-portal-dev.md"
+SL_HYPH=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --dry-run --json)
+node -e '
+  const p = JSON.parse(process.argv[1]);
+  if (p.seat !== "acme-portal-cos" || p.source !== "existing-prefix") process.exit(1);
+' "$SL_HYPH" \
+  && ok "cos inherits hyphenated prefix from existing non-cos handoff (acme-portal-dev -> acme-portal-cos)" \
+  || bad "hyphenated prefix inheritance failed: $SL_HYPH"
+
+# Ops exact checkin + fetch-handoff channel flags, `seat ops ops` -> ops, `seat ops2` rejected, explicit override & --no-prime.
+SL_EXP=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" my --no-prime --dry-run --json -- --model opus)
+SL_OPS=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" ops --dry-run --json)
+SL_OPS_EXPLICIT=$(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" ops ops --dry-run --json)
+node -e '
+  const a = JSON.parse(process.argv[1]);
+  const b = JSON.parse(process.argv[2]);
+  const c = JSON.parse(process.argv[3]);
+  if (a.seat !== "my-cos" || a.prime !== null || !a.claudeArgs.includes("--model") || !a.claudeArgs.includes("opus")) process.exit(1);
+  if (
+    b.seat !== "ops" ||
+    b.role !== "ops" ||
+    !b.prime.includes("`uv run python ~/.claude/scripts/board.py checkin --channel agent-kit/status`") ||
+    !b.prime.includes("`uv run python ~/.claude/scripts/board.py fetch-handoff --channel agent-kit/status`")
+  ) process.exit(1);
+  if (c.seat !== "ops") process.exit(1);
+' "$SL_EXP" "$SL_OPS" "$SL_OPS_EXPLICIT" \
+  && ok "ops primes both checkin and fetch-handoff on agent-kit/status; seat ops ops resolves to ops" \
+  || bad "ops/explicit launch plan failed: $SL_EXP / $SL_OPS / $SL_OPS_EXPLICIT"
+
+# Negative CLI cases: ops2 rejected, missing --cwd value rejected, nonexistent --cwd rejected.
+! (cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" ops2 --dry-run >/dev/null 2>&1) \
+  && ! (cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --cwd --dry-run >/dev/null 2>&1) \
+  && ! (cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --cwd "$SCRATCH/no-such-dir" --dry-run >/dev/null 2>&1) \
+  && ok "seat-launch rejects ops2, missing --cwd value, and nonexistent --cwd" \
+  || bad "seat-launch accepted invalid role or --cwd input"
+
+# Verify real execution path + signal exit propagation using fake claude binaries.
+FAKE_CLAUDE="$SCRATCH/fake-claude.sh"
+cat > "$FAKE_CLAUDE" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_CLAUDE_LOG"
+EOF
+chmod +x "$FAKE_CLAUDE"
+FAKE_CLAUDE_LOG="$SCRATCH/fake-claude.log"
+(cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" AGENT_KIT_CLAUDE_BIN="$FAKE_CLAUDE" FAKE_CLAUDE_LOG="$FAKE_CLAUDE_LOG" "$SL_HOME2/.local/bin/cos" zx)
+grep -qx -- '--agent' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- 'cos' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- '-n' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- 'zx-cos' "$FAKE_CLAUDE_LOG" \
+  && grep -q -- 'board.py checkin' "$FAKE_CLAUDE_LOG" \
+  && ok "cos shim invokes claude with --agent cos -n zx-cos and startup prime prompt" \
+  || bad "fake claude invocation args wrong: $(cat "$FAKE_CLAUDE_LOG" 2>/dev/null)"
+
+FAKE_SIG="$SCRATCH/fake-claude-sig.sh"
+cat > "$FAKE_SIG" <<'EOF'
+#!/usr/bin/env bash
+kill -TERM $$
+EOF
+chmod +x "$FAKE_SIG"
+if (cd "$SL_REPO" && env -u AGENT_KIT_HANDOFFS_DIR HOME="$SL_HOME2" AGENT_KIT_CLAUDE_BIN="$FAKE_SIG" "$SL_HOME2/.local/bin/cos" zx >/dev/null 2>&1); then
+  bad "seat-launch exited 0 when child terminated by SIGTERM"
+else
+  ok "seat-launch exits nonzero when child is terminated by signal"
 fi
 
 # ---------------------------------------------------------------------------

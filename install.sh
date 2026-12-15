@@ -137,11 +137,56 @@ for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/scripts/board.mjs" \
          "$HOME/.claude/scripts/board.py" \
          "$HOME/.claude/scripts/machine-registry.mjs" \
+         "$HOME/.claude/scripts/seat-launch.mjs" \
          "$HOME/.claude/rules/agent-kit-coordination.md" \
          "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('settings.json valid')"
+
+# Install one-word seat launchers (`cos` and `seat`) into ~/.local/bin.
+# Shared ground — like ~/.claude/workflows/, never overwrite a symlink, directory,
+# or regular file that does not carry the exact `# agent-kit-owned` marker on line 2.
+# Writes via a sibling temp file + atomic mv so hard links cannot be overwritten.
+BIN_DIR="$HOME/.local/bin"
+mkdir -p "$BIN_DIR"
+INSTALLED_SHIMS=()
+install_shim() {
+  local cmd="$1"
+  local body="$2"
+  local dest="$BIN_DIR/$cmd"
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    echo "  ! $cmd in ~/.local/bin is a symlink or non-regular file — left untouched."
+    return 0
+  fi
+  if [ -f "$dest" ] && [ "$(sed -n '2p' "$dest")" != "# agent-kit-owned" ]; then
+    echo "  ! $cmd already exists in ~/.local/bin and is not agent-kit-owned — left untouched."
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "$BIN_DIR/.${cmd}.XXXXXX")"
+  printf '%s\n' "$body" > "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dest"
+  INSTALLED_SHIMS+=("$cmd")
+}
+install_shim "cos" '#!/usr/bin/env bash
+# agent-kit-owned
+exec node "$HOME/.claude/scripts/seat-launch.mjs" cos "$@"'
+install_shim "seat" '#!/usr/bin/env bash
+# agent-kit-owned
+exec node "$HOME/.claude/scripts/seat-launch.mjs" "$@"'
+if [ "${#INSTALLED_SHIMS[@]}" -gt 0 ]; then
+  echo "seat launchers installed to ~/.local/bin (${INSTALLED_SHIMS[*]})"
+fi
+if [ -z "${AGENT_KIT_SKIP_VERIFY:-}" ]; then
+  case ":${PATH:-}:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+      echo "  ! ~/.local/bin is not on PATH; add: export PATH=\"\$HOME/.local/bin:\$PATH\""
+      ;;
+  esac
+fi
 
 # Behavior is verified by the suite, against the source tree. Skipped when the
 # suite is what invoked us — verify.sh runs install.sh against scratch HOMEs, and

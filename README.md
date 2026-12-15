@@ -269,15 +269,19 @@ Re-running the installer is always safe; it's idempotent.
 **1. Start the project's cos** in its repository:
 
 ```text
-claude --agent cos -n <project>-cos
+cos                  # resolves <XX>-cos (e.g. ak-cos) and primes checkin/handoff/inbox
+cos ap               # explicit two-letter prefix (reused while local handoff/Board thread exists)
 ```
+
+`./install.sh` copies `scripts/seat-launch.mjs` into `~/.claude/scripts/` and installs `# agent-kit-owned` `cos` and `seat` shims into `~/.local/bin` (ensure `~/.local/bin` is on your `PATH`; existing non-agent-kit files or symlinks there are left untouched). Running `cos` resolves `<XX>-cos` from existing local handoffs or open Board thread files in `~/dev/handoffs/<project>/` on this machine (or two-letter repo initials when none exist locally), launches `claude --agent cos -n <XX>-cos`, and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` immediately. Pass `--no-prime` for a blank prompt, `--dry-run` to preview the command, or run `claude --agent cos -n <project>-cos` directly.
 
 cos reads its charter. With a handoff it picks up where it left off; without one it reads
 the situation, sets up what the project lacks, and opens the first team, starting with
 itself and one dev.
 
 **2. Seats come and go through cos.** cos opens each seat in its own Herdr tab with
-`claude --agent <role> -n <seat>` (one name per seat, such as `<project>-dev2`), hands it
+`seat <role>` (such as `seat dev`, `seat dev2`, `seat review`) or
+`claude --agent <role> -n <seat>`, hands it
 a brief, and reports to the
 project's Board channel. Before a `/clear`, a seat runs `/handoff`; the fresh session
 runs `/ready`.
@@ -396,7 +400,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-218 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+238 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
