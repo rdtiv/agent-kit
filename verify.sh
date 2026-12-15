@@ -428,8 +428,9 @@ printf '%s' "$BO" | grep -q 'dry-run overrides --apply' && printf '%s' "$BO" | g
   && ok "board.mjs sweep --dry-run overrides --apply safely" || bad "sweep apply dry-run: $BO"
 NOPS_BIN="$SCRATCH/nops-bin"
 mkdir -p "$NOPS_BIN"
-ln -sf "$(command -v node)" "$NOPS_BIN/node"
-ln -sf "$(command -v python3)" "$NOPS_BIN/python3"
+# Real executables, not version-manager shims (see the no-ps-bin check above).
+ln -sf "$(node -p 'process.execPath')" "$NOPS_BIN/node"
+ln -sf "$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" "$NOPS_BIN/python3"
 BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" PATH="$NOPS_BIN" "$NOPS_BIN/python3" -B "$DIR/scripts/board.py" sweep --older-than=14d --dry-run --json 2>&1)
 printf '%s' "$BO" | grep -q '"mode": "dry-run"' && printf '%s' "$BO" | grep -q '"olderThan": "14d"' \
   && ok "board.py sweep runs cleanly without ps or git in PATH" || bad "sweep no-ps PATH: $BO"
