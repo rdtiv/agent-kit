@@ -52,7 +52,7 @@
     while preserving unuploaded local edits (`--stdout` inspects Board's copy; `--force`
     replaces local). Check-in names the machine, so Board shows from anywhere which
     machine holds each seat.
-  - **Inbox mentions (`@<seat>`):** Seats can inspect mentions with
+  - **Inbox mentions (`@<principal-handle>/<seat>` or `@[actor-id]`):** Seats can inspect mentions with
     `board.py inbox --unread` or wait without polling via `board.py inbox --wait 30m`
     (in the background). Mentions remain requests, never the owner's approval.
 

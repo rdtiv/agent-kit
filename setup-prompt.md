@@ -394,7 +394,7 @@ const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
 const COS_SHELL =
-  /\b(herdr\s+(?:tab\s+(?:create|close)|pane\s+(?:run|send|close|kill)|send|msg|message)|gh\s+pr\s+(?:merge|close|reopen|ready|review|comment)|gh\s+(?:run\s+rerun|workflow\s+run)|git\s+merge)\b/;
+  /\b(?:herdr\s+(?:tab\s+(?:create|close)|pane\s+(?:run|send|close|kill)|send|msg|message)\b|gh\s+(?:-R\s+\S+\s+)?pr\s+(?:merge|close|reopen|ready|review|comment)\b|gh\s+(?:-R\s+\S+\s+)?(?:run\s+rerun|workflow\s+run)\b|git\s+(?:-[Cc]\s+\S+\s+)*merge(?:\s|$))/;
 const BOARD_POST =
   /\b(?:board\.(?:py|mjs)\s+(?:status|checkout)|(?:vercel\s+board|vb)(?:\s+--?[a-z0-9-]+(?:=\S+|\s+(?!-)\S+)?)*\s+(?:post|reply|edit|tasks\s+(?:create|claim|run|renew|release|complete|fail|block|unblock|reopen|assign|needs|cancel)))\b/;
 
@@ -487,9 +487,9 @@ for (let i = lines.length - 1; i >= 0 && !posted; i--) {
     }
     if (part.name !== "Bash") continue;
     const cmd = typeof part.input?.command === "string" ? part.input.command : "";
-    const segs = cmd.split(/(?:&&|\|\||;|\n)/);
+    const segs = scrubQuotes(cmd).split(/(?:&&|\|\||;|\n)/);
     for (let k = segs.length - 1; k >= 0; k--) {
-      const scrubbed = scrubQuotes(segs[k]);
+      const scrubbed = segs[k];
       if (BOARD_POST.test(scrubbed)) {
         posted = true;
         break;
@@ -1242,7 +1242,7 @@ For a **repo-level** install, the command uses the project path instead:
     while preserving unuploaded local edits (`--stdout` inspects Board's copy; `--force`
     replaces local). Check-in names the machine, so Board shows from anywhere which
     machine holds each seat.
-  - **Inbox mentions (`@<seat>`):** Seats can inspect mentions with
+  - **Inbox mentions (`@<principal-handle>/<seat>` or `@[actor-id]`):** Seats can inspect mentions with
     `board.py inbox --unread` or wait without polling via `board.py inbox --wait 30m`
     (in the background). Mentions remain requests, never the owner's approval.
 

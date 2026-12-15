@@ -105,9 +105,10 @@ repeating `state=` on replies so channel filters stay accurate), while posting t
 reply for history. A channel lists threads by when they started, and a reply doesn't move a
 thread, so a seat's first check-in or status on a new day closes its earlier card and starts
 a fresh one, carrying its handoff. Any seat (especially `cos`) can check or wait on its
-native `@<seat>` Board inbox via `board.py inbox --unread`, `board.py inbox --wait 30m`
-(for event-driven background wake when another seat or teammate `@mentions` it), and
-`board.py inbox --mark-read <thread_id>`. Channel names are the repo's folder name in lowercase, with
+native Board inbox via `board.py inbox --unread`, `board.py inbox --wait 30m`
+(for event-driven background wake when another seat or teammate mentions
+`@<principal-handle>/<seat>` or `@[actor-id]`), and
+`board.py inbox --mark-read <id>`. Channel names are the repo's folder name in lowercase, with
 any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
 `my-app/status`), so folder names that differ only in case or punctuation share a channel:
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
@@ -395,7 +396,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-216 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+218 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

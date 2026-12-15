@@ -62,7 +62,8 @@ function createMockBoardServer() {
   let nextInboxSeq = 0;
 
   function recordInboxMention(msg) {
-    const mentions = [...(msg.text || "").matchAll(/@([a-z0-9/_-]+)/gi)].map((m) => m[1].toLowerCase());
+    // Match real @vercel/board@0.81.0 profile mention syntax: @<principal-handle>/<profile> (here @test/<profile>).
+    const mentions = [...(msg.text || "").matchAll(/@test\/([a-z0-9/_-]+)/gi)].map((m) => m[1].toLowerCase());
     if (!mentions.length) return;
     const threadId = msg.re || msg.id;
     const root = messages.get(threadId) || msg;
@@ -82,7 +83,7 @@ function createMockBoardServer() {
       };
       map.set(threadId, item);
       const seq = String(++nextInboxSeq);
-      const ev = { type: "inbox.item", change: existed ? "woke" : "arrived", item };
+      const ev = { type: "inbox.item", change: existed ? "woke" : "arrived", cursor: seq, item };
       if (!inboxEvents.has(target)) inboxEvents.set(target, []);
       inboxEvents.get(target).push({ seq, event: ev });
       const waiters = inboxWaiters.get(target);
@@ -517,7 +518,8 @@ try {
     assert.equal(readFileSync(handoffAir, "utf8"), "# app-cos, generation 2: handoff\nBoard v2 content\n");
   });
 
-  // 5. Atomic download: if download fails, existing older local file is NOT renamed to .md.prev!
+  // 5. Atomic download: if download fails, existing older untracked local file is NOT renamed to .md.prev!
+  rmSync(join(homeAir, "dev", "handoffs", "My.App", "board", "app-cos.handoff.json"), { force: true });
   writeFileSync(handoffAir, "OLDER LOCAL COPY\n", "utf8");
   const past = new Date(Date.now() - 600_000);
   utimesSync(handoffAir, past, past);
@@ -1394,10 +1396,15 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     const outSkew = await runBoard(hHomeB, ["fetch-handoff", "--seat", "sync-dev", "--project", "My.App"]);
     const afterSkew = readFileSync(pathB, "utf8");
 
-    // Edit B locally -> default fetch preserves local edits, --stdout reads Board, --force replaces + keeps .md.prev.
+    // Edit B locally with a SLOW clock (past mtime) -> default fetch STILL protects SHA-proven unuploaded draft
+    // for both same attId AND after A uploads a newer attId v3!
+    const pastClock = new Date(Date.now() - 600_000);
     writeFileSync(pathB, "# Local draft\n", "utf8");
-    utimesSync(pathB, future, future);
-    const outPreserved = await runBoard(hHomeB, ["fetch-handoff", "--seat", "sync-dev", "--project", "My.App"]);
+    utimesSync(pathB, pastClock, pastClock);
+    const outPreservedSame = await runBoard(hHomeB, ["fetch-handoff", "--seat", "sync-dev", "--project", "My.App"]);
+    writeFileSync(pathA, "# Handoff v3\n", "utf8");
+    await runBoard(hHomeA, ["status", "handoff", "v3", "--attach", pathA, "--seat", "sync-dev", "--project", "My.App", "--role", "dev"]);
+    const outPreservedNewer = await runBoard(hHomeB, ["fetch-handoff", "--seat", "sync-dev", "--project", "My.App"]);
     const keptLocal = readFileSync(pathB, "utf8");
     const outStdout = await runBoard(hHomeB, ["fetch-handoff", "--stdout", "--seat", "sync-dev", "--project", "My.App"]);
     const stillKept = readFileSync(pathB, "utf8");
@@ -1405,15 +1412,16 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     const afterForce = readFileSync(pathB, "utf8");
     const prevAfterForce = readFileSync(pathB.replace(/\.md$/, ".md.prev"), "utf8");
 
-    check("fetch-handoff tracks attId+sha256 across clock skew, preserves local edits, and supports --stdout and --force", () => {
+    check("fetch-handoff tracks attId+sha256 across clock skew, preserves slow-clock local edits, and supports --stdout and --force", () => {
       assert.match(outSkew, /fetched the handoff/);
       assert.equal(afterSkew, "# Handoff v2\n");
-      assert.match(outPreserved, /unuploaded edits/);
+      assert.match(outPreservedSame, /unuploaded edits/);
+      assert.match(outPreservedNewer, /unuploaded edits/);
       assert.equal(keptLocal, "# Local draft\n");
-      assert.equal(outStdout, "# Handoff v2\n");
+      assert.equal(outStdout, "# Handoff v3\n");
       assert.equal(stillKept, "# Local draft\n");
       assert.match(outForce, /fetched the handoff/);
-      assert.equal(afterForce, "# Handoff v2\n");
+      assert.equal(afterForce, "# Handoff v3\n");
       assert.equal(prevAfterForce, "# Local draft\n");
     });
   }
@@ -1426,7 +1434,12 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     mkdirSync(iHomeDev, { recursive: true });
     await runBoard(iHomeCos, ["checkin", "--seat", "inbox-cos", "--project", "My.App", "--role", "cos"]);
     await runBoard(iHomeDev, ["checkin", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
-    await runBoard(iHomeDev, ["status", "working", "ping @inbox-cos review PR 99", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
+    // Bare @inbox-cos does NOT mention a profile in @vercel/board; full @<principal>/<profile> (@test/inbox-cos) does.
+    await runBoard(iHomeDev, ["status", "working", "bare @inbox-cos should not deliver", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
+    const unreadBare = JSON.parse(
+      await runBoard(iHomeCos, ["inbox", "--unread", "--seat", "inbox-cos", "--project", "My.App", "--json"]),
+    );
+    await runBoard(iHomeDev, ["status", "working", "ping @test/inbox-cos review PR 99", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
 
     const unread1 = JSON.parse(
       await runBoard(iHomeCos, ["inbox", "--unread", "--seat", "inbox-cos", "--project", "My.App", "--json"]),
@@ -1439,13 +1452,19 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       await runBoard(iHomeCos, ["inbox", "--unread", "--seat", "inbox-cos", "--project", "My.App", "--json"]),
     );
     const comboErr = await runBoard(iHomeCos, ["inbox", "--unread", "--wait", "5s", "--seat", "inbox-cos", "--project", "My.App"]);
+    const missingMarkVal = JSON.parse(
+      await runBoard(iHomeCos, ["inbox", "--mark-read", "--json", "--seat", "inbox-cos", "--project", "My.App"]),
+    );
+    const missingSeatJson = JSON.parse(
+      await runBoard(iHomeCos, ["inbox", "--unread", "--json", "--project", "My.App"]),
+    );
 
     const waitP = runBoard(
       iHomeCos,
       ["inbox", "--wait", "8s", "--after", unread2.cursor, "--seat", "inbox-cos", "--project", "My.App", "--json"],
     );
     await new Promise((r) => setTimeout(r, 200));
-    await runBoard(iHomeDev, ["status", "working", "hey @inbox-cos follow-up ready", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
+    await runBoard(iHomeDev, ["status", "working", "hey @test/inbox-cos follow-up ready", "--seat", "inbox-dev", "--project", "My.App", "--role", "dev"]);
     const waitRes = JSON.parse(await waitP);
 
     check("per-seat inbox supports --unread, --mark-read, flag validation, and live --wait wake", () => {
@@ -1453,10 +1472,13 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       assert.equal(parseDurationMs("1h"), 3_600_000);
       assert.equal(parseDurationMs("5s"), 5_000);
       assert.equal(parseDurationMs("bad"), null);
+      assert.equal(unreadBare.items.length, 0);
       assert.ok(tid, "expected unread mention item in inbox-cos inbox");
       assert.equal(marked.marked, true);
       assert.equal(unread2.items.length, 0);
       assert.match(comboErr, /cannot be combined/);
+      assert.equal(missingMarkVal.error, "invalid_flag");
+      assert.equal(missingSeatJson.error, "missing_seat");
       assert.equal(waitRes.timeout, false);
       assert.equal(waitRes.event?.type, "inbox.item");
       assert.match(waitRes.event?.item?.last?.text || "", /follow-up ready/);
@@ -1576,9 +1598,10 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const outSkew = await runBoard(sqlHomeB, ["fetch-handoff", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
       const bAfterSkew = readFileSync(sqlHandoffPathB, "utf8");
 
-      // Now edit B locally (unuploaded edits) and check default preserves it, --stdout reads Board, --force replaces it.
+      // Now edit B locally with a slow clock (past mtime) -> default preserves it, --stdout reads Board, --force replaces it.
+      const pastSql = new Date(Date.now() - 600_000);
       writeFileSync(sqlHandoffPathB, "# Local unuploaded edit\n", "utf8");
-      utimesSync(sqlHandoffPathB, future, future);
+      utimesSync(sqlHandoffPathB, pastSql, pastSql);
       const outPreserve = await runBoard(sqlHomeB, ["fetch-handoff", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
       const bPreserved = readFileSync(sqlHandoffPathB, "utf8");
       const outStdout = await runBoard(sqlHomeB, ["fetch-handoff", "--stdout", "--seat", "sql-dev", "--project", "My.App"], { BOARD_URL: localUrl });
@@ -1601,7 +1624,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
 
       // 21. Per-seat inbox (--unread, --mark-read, --wait live mention wake) on real SQLite server.
       await runBoard(sqlHomeA, ["checkin", "--seat", "sql-cos", "--project", "My.App", "--role", "cos"], { BOARD_URL: localUrl });
-      await runBoard(sqlHomeB, ["status", "working", "ping @sql-cos review PR 42", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      await runBoard(sqlHomeB, ["status", "working", "ping @tester/sql-cos review PR 42", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
       const inboxUnread = JSON.parse(
         await runBoard(sqlHomeA, ["inbox", "--unread", "--seat", "sql-cos", "--project", "My.App", "--json"], { BOARD_URL: localUrl }),
       );
@@ -1621,7 +1644,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         { BOARD_URL: localUrl },
       );
       await new Promise((r) => setTimeout(r, 250));
-      await runBoard(sqlHomeB, ["status", "working", "hey @sql-cos second review ready", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
+      await runBoard(sqlHomeB, ["status", "working", "hey @tester/sql-cos second review ready", "--seat", "sql-dev", "--project", "My.App", "--role", "dev"], { BOARD_URL: localUrl });
       const waitResult = JSON.parse(await waitPromise);
 
       check("per-seat inbox supports --unread, --mark-read, flag validation, and live --wait wake on real SQLite server", () => {

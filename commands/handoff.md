@@ -44,7 +44,7 @@ from what you write now. That conversation will know nothing else. Write for it.
    owner gave you is under "Rules for this seat" and every decision is under "Decided".
 
 6. Post a summary on Board, with the handoff attached so another machine can fetch it
-   and Viewboard can open it straight from your root card (`handoff_att` / `handoff_at`).
+   and the Board viewer can open it straight from your root card (`handoff_att` / `handoff_at`).
    One line each for the state, what is next, and what waits on the owner:
 
    ```

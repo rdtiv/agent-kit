@@ -435,7 +435,7 @@ if [ -n "$BOARD_SDK_LIB" ]; then
   if AGENT_KIT_BOARD_LIB="$BOARD_SDK_LIB" node "$DIR/tests/board-sdk.test.mjs" > "$SCRATCH/board-sdk.log" 2>&1; then
     ok "board-sdk.test.mjs passed against @vercel/board ($(tail -1 "$SCRATCH/board-sdk.log"))"
   else
-    bad "board-sdk.test.mjs failed — $(tail -5 "$SCRATCH/board-sdk.log")"
+    bad "board-sdk.test.mjs failed — $(tail -20 "$SCRATCH/board-sdk.log")"
   fi
 elif [ "${AGENT_KIT_SKIP_NPM:-0}" = "1" ]; then
   ok "board-sdk.test.mjs skipped (AGENT_KIT_SKIP_NPM=1 and no installed SDK)"
@@ -515,6 +515,13 @@ out=$(br '{"session_id":"c5","agent_type":"dev","transcript_path":"'"$TCOS_HERDR
 [ -z "$out" ] && ok "dev seat is unaffected by cos-only herdr orchestration rules" || bad "dev seat triggered cos rule: $out"
 out=$(br '{"session_id":"c6","agent_type":"cos","transcript_path":"'"$TCOS_POSTED"'"}')
 [ -z "$out" ] && ok "cos seat posting to Board after herdr dispatch is not reminded" || bad "cos posted reminded: $out"
+TCOS_MB="$SCRATCH/t-cos-mb.jsonl"; TCOS_QUOTED="$SCRATCH/t-cos-quoted.jsonl"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git merge-base main HEAD"}}]}}' > "$TCOS_MB"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"herdr pane run dev-1 \"run tests; board.py status done x\""}}]}}' > "$TCOS_QUOTED"
+out=$(br '{"session_id":"c7","agent_type":"cos","transcript_path":"'"$TCOS_MB"'"}')
+[ -z "$out" ] && ok "cos seat read-only git merge-base does not trigger reminder" || bad "git merge-base triggered cos rule: $out"
+out=$(br '{"session_id":"c8","agent_type":"cos","transcript_path":"'"$TCOS_QUOTED"'"}')
+printf '%s' "$out" | grep -q '"decision":"block"' && ok "quoted board.py status inside herdr dispatch does not suppress cos reminder" || bad "quoted board.py suppressed cos reminder: $out"
 
 section "first_turn.py & fleet.py edge cases"
 FT_HOME="$SCRATCH/fthome"; FT_REPO="$SCRATCH/myproj"
