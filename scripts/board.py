@@ -8,17 +8,19 @@ blocks a seat.
 Usage: uv run python ~/.claude/scripts/board.py checkin
        uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"
        uv run python ~/.claude/scripts/board.py checkout ["<line>"]
-       uv run python ~/.claude/scripts/board.py fetch-handoff
+       uv run python ~/.claude/scripts/board.py fetch-handoff [--force] [--stdout]
+       uv run python ~/.claude/scripts/board.py inbox [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json]
        uv run python ~/.claude/scripts/board.py read [--channel <path>] [--label k=v] [--limit <n>] [--json]
        uv run python ~/.claude/scripts/board.py register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json]
        uv run python ~/.claude/scripts/board.py machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json]
 
-Options: --channel <path>, --seat <name>, --attach <file>, --no-sync, --dry-run
+Options: --channel <path>, --seat <name>, --attach <file>, --no-sync, --force, --stdout, --dry-run
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +34,7 @@ COMMANDS = {
     "status",
     "checkout",
     "fetch-handoff",
+    "inbox",
     "read",
     "register-machine",
     "machines",
@@ -53,11 +56,36 @@ VALUE_FLAGS = {
     "--repo",
     "--os",
     "--cli",
+    "--wait",
+    "--after",
+    "--mark-read",
 }
 
 
 def has_flag(argv: list[str], flag: str) -> bool:
     return flag in argv
+
+
+def flag_value(argv: list[str], flag: str) -> str | None:
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def parse_wait_seconds(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m|h)?", raw.strip().lower())
+    if not m:
+        return None
+    n = float(m.group(1))
+    unit = m.group(2) or "s"
+    mult = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+    secs = n * mult
+    if secs <= 0 or secs > 24 * 3600:
+        return None
+    return secs
 
 
 def find_subcommand(argv: list[str]) -> str | None:
@@ -108,12 +136,18 @@ def main() -> None:
             if seat:
                 extra.extend(["--seat", seat])
 
+    timeout_s = 45.0
+    if sub == "inbox":
+        wait_s = parse_wait_seconds(flag_value(argv, "--wait"))
+        if wait_s is not None:
+            timeout_s = max(45.0, wait_s + 30.0)
+
     try:
-        r = subprocess.run([node, str(script), *argv, *extra], timeout=45)
+        r = subprocess.run([node, str(script), *argv, *extra], timeout=timeout_s)
         if r.returncode != 0:
             print(f"board: board.mjs exited {r.returncode}")
     except subprocess.TimeoutExpired:
-        print("board: board.mjs did not answer within 45 s")
+        print(f"board: board.mjs did not answer within {int(timeout_s)} s")
     except OSError as exc:
         print(f"board: could not start board.mjs: {exc}")
 

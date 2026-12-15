@@ -20,6 +20,7 @@
  *   what went wrong.
  */
 
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -55,7 +56,8 @@ const HANDOFFS = join(homedir(), "dev", "handoffs");
 const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--dry-run]
        node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--dry-run]
        node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--force] [--stdout] [--dry-run]
+       node ~/.claude/scripts/board.mjs inbox [--seat <name>] [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs read [--channel <path>] [--label k=v] [--limit <n>] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs register-machine [--channel fleet/machines] [--machine <name>] [--tier <tier>] [--root <dir>]... [--cap <tag>]... [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs machines [--channel fleet/machines] [--repo <owner/repo|slug>] [--cap <tag>] [--os <os>] [--cli <name>] [--json] [--dry-run]
@@ -224,6 +226,14 @@ function threadFile(project, seat) {
   return join(HANDOFFS, project, "board", `${seatFileSlug(seat)}.json`);
 }
 
+function handoffMetaFile(project, seat) {
+  return join(HANDOFFS, project, "board", `${seatFileSlug(seat)}.handoff.json`);
+}
+
+function sha256Hex(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
 function readThreadFile(tf) {
   try {
     const parsed = JSON.parse(readFileSync(tf, "utf8"));
@@ -236,6 +246,19 @@ function readThreadFile(tf) {
 function writeThreadFile(tf, data) {
   mkdirSync(dirname(tf), { recursive: true });
   writeFileSync(tf, JSON.stringify(data) + "\n", "utf8");
+}
+
+export function parseDurationMs(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s);
+  if (!m) return null;
+  const n = Number.parseFloat(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2] || "s";
+  const mult = unit === "ms" ? 1 : unit === "s" ? 1000 : unit === "m" ? 60_000 : 3_600_000;
+  const ms = Math.round(n * mult);
+  if (ms <= 0 || ms > 24 * 3_600_000) return null;
+  return ms;
 }
 
 function resolveBoardModulePath() {
@@ -370,12 +393,35 @@ function vercelCliFetch(parsedUrl, init = {}) {
   }
   const rawBin = process.env.AGENT_KIT_VERCEL_CLI?.trim() || "vercel";
   const resolved = resolveCommandExec(rawBin) || { cmd: rawBin, prefixArgs: [] };
+  const waitParam = Number.parseFloat(parsedUrl.searchParams.get("wait") || "");
+  const timeoutMs =
+    Number.isFinite(waitParam) && waitParam > 0
+      ? Math.max(30_000, Math.min(300_000, Math.ceil((waitParam + 15) * 1000)))
+      : 30_000;
   return new Promise((resolvePromise, rejectPromise) => {
+    const signal = init.signal;
+    if (signal?.aborted) {
+      const abortErr = new Error("The operation was aborted");
+      abortErr.name = "AbortError";
+      rejectPromise(abortErr);
+      return;
+    }
+    let settled = false;
+    let onAbort = null;
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
     const child = execFile(
       resolved.cmd,
       [...resolved.prefixArgs, ...args],
-      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024, encoding: "utf8" },
+      { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, encoding: "utf8" },
       (err, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         const parsed = parseRawHttpResponse(stdout);
         if (parsed) {
           resolvePromise(parsed);
@@ -424,6 +470,22 @@ function vercelCliFetch(parsedUrl, init = {}) {
         );
       },
     );
+    if (signal) {
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        const abortErr = new Error("The operation was aborted");
+        abortErr.name = "AbortError";
+        rejectPromise(abortErr);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     if (child.stdin) {
       child.stdin.on("error", () => {});
       if (hasBody) {
@@ -798,6 +860,9 @@ function parseArgs(rawArgv) {
     dry: false,
     noSync: false,
     json: false,
+    force: false,
+    stdout: false,
+    unread: false,
     channel: null,
     seat: null,
     project: null,
@@ -813,6 +878,9 @@ function parseArgs(rawArgv) {
     repo: null,
     os: null,
     cli: null,
+    wait: null,
+    after: null,
+    markRead: null,
   };
 
   for (let i = 0; i < rawArgv.length; i++) {
@@ -823,6 +891,12 @@ function parseArgs(rawArgv) {
       opts.noSync = true;
     } else if (a === "--json") {
       opts.json = true;
+    } else if (a === "--force") {
+      opts.force = true;
+    } else if (a === "--stdout") {
+      opts.stdout = true;
+    } else if (a === "--unread") {
+      opts.unread = true;
     } else if (a === "--channel" && i + 1 < rawArgv.length) {
       opts.channel = rawArgv[++i];
     } else if (a === "--seat" && i + 1 < rawArgv.length) {
@@ -856,6 +930,15 @@ function parseArgs(rawArgv) {
       opts.os = rawArgv[++i];
     } else if (a === "--cli" && i + 1 < rawArgv.length) {
       opts.cli = rawArgv[++i];
+    } else if (a === "--wait") {
+      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.wait = rawArgv[++i];
+      else opts.flagError = "--wait requires a duration value (e.g. 30m)";
+    } else if (a === "--after") {
+      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.after = rawArgv[++i];
+      else opts.flagError = "--after requires a cursor value";
+    } else if (a === "--mark-read") {
+      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.markRead = rawArgv[++i];
+      else opts.flagError = "--mark-read requires a thread or message ID";
     } else {
       args.push(a);
     }
@@ -1138,10 +1221,12 @@ async function cmdStatus(ctx) {
   const liveCard = cardText(seat, state, line, info);
 
   let uploaded = null;
+  let attachBuf = null;
   if (attachFile) {
     try {
+      attachBuf = readFileSync(attachFile);
       uploaded = await client.upload({
-        data: new Uint8Array(readFileSync(attachFile)),
+        data: new Uint8Array(attachBuf),
         name: basename(attachFile),
       });
     } catch (err) {
@@ -1149,9 +1234,12 @@ async function cmdStatus(ctx) {
     }
   }
 
+  const hmf = handoffMetaFile(ctx.project, seat);
+  const isSeatHandoff = Boolean(uploaded && uploaded.name === `${seatFileSlug(seat)}.md`);
+
   if (!threadId) {
     const labels = { state, seat, machine };
-    if (uploaded && uploaded.name === `${seatFileSlug(seat)}.md`) {
+    if (isSeatHandoff) {
       labels.handoff_att = uploaded.id;
       labels.handoff_at = new Date().toISOString();
     }
@@ -1174,6 +1262,13 @@ async function cmdStatus(ctx) {
           role: info.role,
           machine,
           state,
+        });
+      }
+      if (isSeatHandoff && attachBuf) {
+        writeThreadFile(hmf, {
+          attId: uploaded.id,
+          at: labels.handoff_at,
+          sha256: sha256Hex(attachBuf),
         });
       }
       console.log(`board: ${state} posted`);
@@ -1205,7 +1300,7 @@ async function cmdStatus(ctx) {
       console.log(`board: post failed: ${errMsg(err)}`);
       return;
     }
-    if (uploaded.name === `${seatFileSlug(seat)}.md`) {
+    if (isSeatHandoff) {
       labelSet.handoff_att = uploaded.id;
       labelSet.handoff_at = replyMsg?.createdAt || new Date().toISOString();
     }
@@ -1218,6 +1313,13 @@ async function cmdStatus(ctx) {
     const settled = await Promise.allSettled(updateOps);
     if (labelIdx !== -1 && settled[labelIdx].status === "rejected") {
       labelOk = false;
+    }
+    if (isSeatHandoff && attachBuf) {
+      writeThreadFile(hmf, {
+        attId: uploaded.id,
+        at: labelSet.handoff_at,
+        sha256: sha256Hex(attachBuf),
+      });
     }
     for (const r of settled) {
       if (r.status === "rejected") {
@@ -1381,44 +1483,104 @@ async function cmdCheckout(ctx) {
   } catch {
     // already absent
   }
+  try {
+    unlinkSync(handoffMetaFile(project, seat));
+  } catch {
+    // already absent
+  }
   archiveLocalHandoff(project, seat);
   console.log(`board: ${seat} checked out`);
 }
 
 async function cmdFetchHandoff(ctx) {
-  const { project, seat, channel, dry } = ctx;
+  const { project, seat, channel, opts, dry } = ctx;
   const fileSeat = seatFileSlug(seat);
   const localPath = join(HANDOFFS, project, `${fileSeat}.md`);
+  const hmf = handoffMetaFile(project, seat);
 
   if (dry) {
     console.log(`would read ${channel} label=seat=${seat} limit=100`);
-    console.log(`would download latest open ${fileSeat}.md into ${localPath} (atomic temp-file swap)`);
+    if (opts.stdout) {
+      console.log(`would download latest open ${fileSeat}.md to stdout`);
+    } else if (opts.force) {
+      console.log(`would force-download latest open ${fileSeat}.md into ${localPath} (atomic temp-file swap)`);
+    } else {
+      console.log(`would download latest open ${fileSeat}.md into ${localPath} (atomic temp-file swap)`);
+    }
     return;
   }
 
   const b = await openBoard();
   if (!b) return;
 
+  const diag = (msg) => logWarn(opts, msg);
+
   const lookup = await findOpenSeatThreads(b, channel, seat);
   if (!lookup.ok) {
-    console.log(`board: could not read ${channel}: ${errMsg(lookup.error)}`);
+    diag(`board: could not read ${channel}: ${errMsg(lookup.error)}`);
     return;
   }
 
   const { best, incomplete } = await findLatestHandoffForThreads(b, lookup.threads, seat);
   if (incomplete) {
-    console.log(`board: could not inspect all open threads for ${seat} on ${channel}; keeping local handoff`);
+    diag(`board: could not inspect all open threads for ${seat} on ${channel}; keeping local handoff`);
     return;
   }
   if (!best) {
-    console.log(`board: no open handoff for ${seat} on ${channel}`);
+    diag(`board: no open handoff for ${seat} on ${channel}`);
     return;
   }
 
-  const boardMs = Date.parse(best.when);
-  if (existsSync(localPath)) {
+  if (opts.stdout) {
+    try {
+      const res = await b.download(best.attId);
+      if (!res || !res.ok) {
+        const detail = res ? `HTTP ${res.status}` : "empty response";
+        diag(`board: download failed: ${detail}`);
+        return;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      process.stdout.write(buf);
+    } catch (err) {
+      diag(`board: download failed: ${errMsg(err)}`);
+    }
+    return;
+  }
+
+  let preDownloadSha = null;
+  if (!opts.force && existsSync(localPath)) {
+    const boardMs = Date.parse(best.when);
     const localMs = statSync(localPath).mtimeMs;
-    if (Number.isFinite(boardMs) && localMs >= boardMs) {
+    const localSha = sha256Hex(readFileSync(localPath));
+    preDownloadSha = localSha;
+    const meta = readThreadFile(hmf);
+    const metaAtt = typeof meta.attId === "string" ? meta.attId : null;
+    const metaSha = typeof meta.sha256 === "string" ? meta.sha256 : null;
+
+    // If we have a recorded sync baseline and the local file diverged from it, ALWAYS protect
+    // the unuploaded local draft regardless of clock/mtime skew unless --force is passed.
+    if (metaAtt && metaSha && localSha !== metaSha) {
+      if (metaAtt === best.attId) {
+        console.log(
+          `board: local handoff has unuploaded edits (${localPath}); pass --force to replace with Board's ${best.attId}`,
+        );
+      } else {
+        console.log(
+          `board: local handoff has unuploaded edits and Board has newer ${best.attId} (${localPath}); use --stdout to compare or --force to replace`,
+        );
+      }
+      return;
+    }
+
+    if (metaAtt && metaAtt === best.attId) {
+      console.log(`board: the handoff here is the newest (${localPath})`);
+      return;
+    }
+
+    // No known local edits: if local matches previous synced SHA, pull Board's newer attId
+    // regardless of mtime; if no baseline exists yet, fall back to mtime comparison.
+    const localUnmodifiedSinceSync = Boolean(metaAtt && metaSha && localSha === metaSha);
+    if (!localUnmodifiedSinceSync && Number.isFinite(boardMs) && localMs >= boardMs) {
       console.log(`board: the handoff here is the newest (${localPath})`);
       return;
     }
@@ -1427,6 +1589,7 @@ async function cmdFetchHandoff(ctx) {
   // Atomic download: write to temp file first, ONLY rotate existing local file after download succeeds.
   mkdirSync(dirname(localPath), { recursive: true });
   const tmpPath = `${localPath}.tmp.${process.pid}`;
+  let downloadedBuf;
   try {
     const res = await b.download(best.attId);
     if (!res || !res.ok) {
@@ -1434,8 +1597,8 @@ async function cmdFetchHandoff(ctx) {
       console.log(`board: download failed: ${detail}`);
       return;
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    writeFileSync(tmpPath, buf);
+    downloadedBuf = Buffer.from(await res.arrayBuffer());
+    writeFileSync(tmpPath, downloadedBuf);
   } catch (err) {
     try {
       unlinkSync(tmpPath);
@@ -1446,13 +1609,225 @@ async function cmdFetchHandoff(ctx) {
     return;
   }
 
+  // Re-check for concurrent local edits during download before swapping.
+  if (!opts.force && preDownloadSha !== null && existsSync(localPath)) {
+    const currentSha = sha256Hex(readFileSync(localPath));
+    if (currentSha !== preDownloadSha) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      console.log(
+        `board: local handoff changed during download (${localPath}); keeping local copy (pass --force to replace)`,
+      );
+      return;
+    }
+  }
+
   if (existsSync(localPath)) {
     const prevPath = localPath.replace(/\.md$/, ".md.prev");
     renameSync(localPath, prevPath);
     console.log(`board: Board has a newer handoff; the copy here is kept as ${prevPath}`);
   }
   renameSync(tmpPath, localPath);
+  writeThreadFile(hmf, {
+    attId: best.attId,
+    at: best.when || new Date().toISOString(),
+    sha256: sha256Hex(downloadedBuf),
+  });
   console.log(`board: fetched the handoff of ${best.when.slice(0, 16)} to ${localPath}`);
+}
+
+function formatInboxItem(item) {
+  const ch = item?.first?.channel || "?";
+  const last = item?.last || item?.first;
+  const sender = last?.by?.profile || last?.by?.actor || "?";
+  const rawText = String(last?.text || "").replace(/\s+/g, " ").trim();
+  const snippet = rawText.length > 140 ? `${rawText.slice(0, 137)}...` : rawText;
+  const unreadBadge =
+    item?.unread > 0 || item?.unreadTask
+      ? ` [unread:${item.unread || 0}${item.unreadTask ? `/${item.unreadTask}` : ""}]`
+      : "";
+  const reasons = Array.isArray(item?.reasons) && item.reasons.length ? ` (${item.reasons.join(",")})` : "";
+  const itemId = item?.message ?? item?.thread;
+  return `  ${itemId}${unreadBadge} #${ch}${reasons} ${sender}: ${snippet}`;
+}
+
+async function cmdInbox(ctx) {
+  const { seat, opts, dry } = ctx;
+  const profile = profileSlug(seat);
+
+  if (opts.flagError) {
+    logWarn(opts, `board: ${opts.flagError}`);
+    if (opts.json) console.log(JSON.stringify({ error: "invalid_flag", message: opts.flagError }));
+    return;
+  }
+  if (opts.wait && opts.unread) {
+    logWarn(opts, "board: --wait and --unread cannot be combined; pass one or the other");
+    if (opts.json) console.log(JSON.stringify({ error: "wait_and_unread_mutually_exclusive" }));
+    return;
+  }
+  if (opts.wait && opts.markRead) {
+    logWarn(opts, "board: --wait and --mark-read cannot be combined; pass one or the other");
+    if (opts.json) console.log(JSON.stringify({ error: "wait_and_mark_read_mutually_exclusive" }));
+    return;
+  }
+  if (opts.after && !opts.wait) {
+    logWarn(opts, "board: --after only applies with --wait");
+    if (opts.json) console.log(JSON.stringify({ error: "after_requires_wait" }));
+    return;
+  }
+  const waitMs = opts.wait ? parseDurationMs(opts.wait) : null;
+  if (opts.wait && !waitMs) {
+    logWarn(opts, `board: invalid --wait duration "${opts.wait}" (use e.g. 30s, 5m, 30m, 1h)`);
+    if (opts.json) console.log(JSON.stringify({ error: "invalid_wait_duration" }));
+    return;
+  }
+
+  if (dry) {
+    if (opts.markRead) {
+      console.log(`would mark inbox item ${opts.markRead} read --as ${profile}`);
+    } else if (opts.wait) {
+      const afterNote = opts.after ? ` --after ${opts.after}` : "";
+      console.log(`would wait ${opts.wait} on inbox --as ${profile}${afterNote}`);
+    } else {
+      console.log(`would read ${opts.unread ? "unread " : ""}inbox --as ${profile} --limit ${opts.limit}`);
+    }
+    return;
+  }
+
+  const b = await openBoard();
+  if (!b) return;
+  const client = b.as(profile);
+
+  if (opts.markRead) {
+    try {
+      const item = await client.inbox.mark(opts.markRead);
+      if (opts.json) {
+        console.log(JSON.stringify({ marked: true, item }, null, 2));
+      } else {
+        console.log(`board: marked ${opts.markRead} read for ${seat}`);
+      }
+    } catch (err) {
+      if (opts.json) {
+        console.log(JSON.stringify({ marked: false, error: errMsg(err) }, null, 2));
+      } else {
+        console.log(`board: could not mark ${opts.markRead} read: ${errMsg(err)}`);
+      }
+    }
+    return;
+  }
+
+  if (opts.wait) {
+    const controller = new AbortController();
+    let aborted = false;
+    const onSig = () => {
+      aborted = true;
+      controller.abort();
+    };
+    process.once("SIGINT", onSig);
+    process.once("SIGTERM", onSig);
+    let after = opts.after || undefined;
+    let event = null;
+    const deadline = Date.now() + waitMs;
+    try {
+      if (!after) {
+        const init = await client.inbox.poll({ wait: 0 }, controller.signal);
+        after = init?.cursor;
+      }
+      while (!controller.signal.aborted) {
+        const left = deadline - Date.now();
+        if (left <= 0) break;
+        const next = await client.inbox.wait({ after }, { timeout: left, signal: controller.signal });
+        if (!next) break;
+        after = next.cursor || after;
+        if (next.type === "inbox.item" && (next.change === "arrived" || next.change === "woke")) {
+          event = next;
+          break;
+        }
+      }
+    } catch (err) {
+      if (!aborted) {
+        if (opts.json) {
+          console.log(JSON.stringify({ event: null, cursor: after || null, error: errMsg(err) }, null, 2));
+        } else {
+          console.log(`board: inbox wait failed: ${errMsg(err)}`);
+        }
+        return;
+      }
+    } finally {
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+    }
+
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          { event, cursor: after || null, timeout: !event && !aborted, ...(aborted ? { aborted: true } : {}) },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (aborted && !event) {
+      console.log(`board: inbox wait interrupted for ${seat}${after ? ` (cursor: ${after})` : ""}`);
+      return;
+    }
+    if (!event) {
+      console.log(`board: no new inbox items for ${seat} within ${opts.wait}${after ? ` (cursor: ${after})` : ""}`);
+      return;
+    }
+    console.log(`board: new inbox item for ${seat}:`);
+    console.log(formatInboxItem(event.item));
+    if (event.cursor) {
+      console.log(`  cursor: ${event.cursor}`);
+    }
+    return;
+  }
+
+  try {
+    let before;
+    let page = null;
+    const collected = [];
+    for (let hop = 0; hop < 5; hop++) {
+      page = await client.inbox.items({
+        ...(opts.unread ? { unread: true } : {}),
+        ...(before ? { before } : {}),
+        limit: opts.limit,
+      });
+      const batch = Array.isArray(page?.items) ? page.items : [];
+      collected.push(...batch);
+      if (collected.length >= opts.limit || !opts.unread || !page?.older || batch.length > 0) break;
+      before = page.older;
+    }
+    const items = collected.slice(0, opts.limit);
+    const outPage = { ...(page || {}), items };
+    if (opts.json) {
+      console.log(JSON.stringify(outPage, null, 2));
+      return;
+    }
+    if (!items.length) {
+      const moreNote = page?.older ? " (more older pages exist)" : "";
+      console.log(
+        `board: no ${opts.unread ? "unread " : ""}inbox items for ${seat}${page?.cursor ? ` (cursor: ${page.cursor})` : ""}${moreNote}`,
+      );
+      return;
+    }
+    for (const item of items) {
+      console.log(formatInboxItem(item));
+    }
+    if (page?.cursor) {
+      console.log(`  cursor: ${page.cursor}`);
+    }
+  } catch (err) {
+    if (opts.json) {
+      console.log(JSON.stringify({ items: [], error: errMsg(err) }, null, 2));
+    } else {
+      console.log(`board: could not read inbox for ${seat}: ${errMsg(err)}`);
+    }
+  }
 }
 
 async function cmdRead(ctx) {
@@ -1555,7 +1930,7 @@ async function findMachineThreads(b, channel, machineFilter = null) {
 }
 
 function logWarn(opts, msg) {
-  if (opts?.json) console.error(msg);
+  if (opts?.json || opts?.stdout) console.error(msg);
   else console.log(msg);
 }
 
@@ -1845,7 +2220,16 @@ export async function main(rawArgv = process.argv.slice(2)) {
   const sub = args[0];
   if (
     !sub ||
-    !["checkin", "status", "checkout", "fetch-handoff", "read", "register-machine", "machines"].includes(sub)
+    ![
+      "checkin",
+      "status",
+      "checkout",
+      "fetch-handoff",
+      "inbox",
+      "read",
+      "register-machine",
+      "machines",
+    ].includes(sub)
   ) {
     console.log(USAGE);
     return;
@@ -1886,7 +2270,9 @@ export async function main(rawArgv = process.argv.slice(2)) {
 
   const seat = opts.seat;
   if (!seat) {
-    console.log("board: this session has no seat name, so it does not check in. Run /rename <seat> first.");
+    const msg = "board: this session has no seat name, so it does not check in. Run /rename <seat> first.";
+    logWarn(opts, msg);
+    if (opts.json) console.log(JSON.stringify({ error: "missing_seat", message: msg }));
     return;
   }
 
@@ -1916,6 +2302,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
 
   if (sub === "checkin") await cmdCheckin(ctx);
   else if (sub === "fetch-handoff") await cmdFetchHandoff(ctx);
+  else if (sub === "inbox") await cmdInbox(ctx);
   else if (sub === "status") await cmdStatus(ctx);
   else if (sub === "checkout") await cmdCheckout(ctx);
 }

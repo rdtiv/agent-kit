@@ -9,7 +9,9 @@
 //   - since its last Board write (`board.py`/`board.mjs` status or checkout, or direct
 //     `vercel board`/`vb` post, reply, edit, or mutating `tasks` subcommand), the seat did
 //     real work: an Edit, Write, NotebookEdit, MultiEdit, or shell `git commit`, `git push`,
-//     or `gh pr create`;
+//     or `gh pr create` — or, for `cos`, team/PR orchestration (`herdr` mutating commands,
+//     `gh pr merge|close|reopen|ready|review|comment`, `gh run rerun`, `gh workflow run`,
+//     `git merge`);
 //   - this stop was not itself caused by a stop hook (no loops).
 // Anything unexpected (no transcript, odd input) and it stays silent: fail-open.
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
@@ -19,6 +21,8 @@ import { join } from "node:path";
 const HOUR = 60 * 60 * 1000;
 const REAL_WORK = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 const REAL_SHELL = /\b(git\s+commit|git\s+push|gh\s+pr\s+create)\b/;
+const COS_SHELL =
+  /\b(?:herdr\s+(?:tab\s+(?:create|close)|pane\s+(?:run|send|close|kill)|send|msg|message)\b|gh\s+(?:-R\s+\S+\s+)?pr\s+(?:merge|close|reopen|ready|review|comment)\b|gh\s+(?:-R\s+\S+\s+)?(?:run\s+rerun|workflow\s+run)\b|git\s+(?:-[Cc]\s+\S+\s+)*merge(?:\s|$))/;
 const BOARD_POST =
   /\b(?:board\.(?:py|mjs)\s+(?:status|checkout)|(?:vercel\s+board|vb)(?:\s+--?[a-z0-9-]+(?:=\S+|\s+(?!-)\S+)?)*\s+(?:post|reply|edit|tasks\s+(?:create|claim|run|renew|release|complete|fail|block|unblock|reopen|assign|needs|cancel)))\b/;
 
@@ -43,10 +47,13 @@ function boardConfigured(home) {
     return true;
   }
   const authPaths = [
+    process.env.XDG_DATA_HOME ? join(process.env.XDG_DATA_HOME, "com.vercel.cli", "auth.json") : null,
+    process.env.APPDATA ? join(process.env.APPDATA, "com.vercel.cli", "Data", "auth.json") : null,
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "com.vercel.cli", "Data", "auth.json") : null,
     join(home, "Library", "Application Support", "com.vercel.cli", "auth.json"),
     join(home, ".local", "share", "com.vercel.cli", "auth.json"),
     join(home, ".config", "com.vercel.cli", "auth.json"),
-  ];
+  ].filter(Boolean);
   return authPaths.some((p) => existsSync(p));
 }
 
@@ -108,14 +115,14 @@ for (let i = lines.length - 1; i >= 0 && !posted; i--) {
     }
     if (part.name !== "Bash") continue;
     const cmd = typeof part.input?.command === "string" ? part.input.command : "";
-    const segs = cmd.split(/(?:&&|\|\||;|\n)/);
+    const segs = scrubQuotes(cmd).split(/(?:&&|\|\||;|\n)/);
     for (let k = segs.length - 1; k >= 0; k--) {
-      const scrubbed = scrubQuotes(segs[k]);
+      const scrubbed = segs[k];
       if (BOARD_POST.test(scrubbed)) {
         posted = true;
         break;
       }
-      if (REAL_SHELL.test(scrubbed)) {
+      if (REAL_SHELL.test(scrubbed) || (role === "cos" && COS_SHELL.test(scrubbed))) {
         work++;
       }
     }
@@ -130,12 +137,18 @@ try {
   quiet();
 }
 
+const reason =
+  role === "cos"
+    ? "You coordinated team or PR work since your last Board post. Update your status card before you stop: " +
+      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"State: <headline> | Active: <seats or none> | Next: <next> | Waiting: <owner or none>\"`. " +
+      "This reminder comes at most once an hour."
+    : "You did real work since your last Board post. Post one line on where it stands before you stop: " +
+      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
+      "This reminder comes at most once an hour.";
+
 process.stdout.write(
   JSON.stringify({
     decision: "block",
-    reason:
-      "You did real work since your last Board post. Post one line on where it stands before you stop: " +
-      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
-      "This reminder comes at most once an hour.",
+    reason,
   }) + "\n",
 );

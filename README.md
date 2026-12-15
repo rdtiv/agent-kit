@@ -87,11 +87,14 @@ up in the fresh session; `/exec-briefing` gives the owner one page across the se
 Handoffs live at `~/dev/handoffs/<project>/<seat>.md`, keyed by the repository's folder name,
 so two repositories with the same folder name share one handoff folder: give them
 different names. **A handoff is a file on one machine.** Working a repo on both Macs is fine, but the best
-practice is one machine per seat. `/handoff` attaches the file to its Board post, and
-`board.py fetch-handoff` brings it to the other Mac when needed. Board shows from either Mac which machine holds each seat.
+practice is one machine per seat. `/handoff` keeps the local file as primary and attaches it
+to its Board post (stamping `handoff_att` and `handoff_at` on the root card), and
+`board.py fetch-handoff` syncs newer Board attachments by attachment ID and SHA-256 hash
+(protecting unuploaded local edits; pass `--stdout` to inspect without modifying disk or
+`--force` to replace while preserving `.md.prev`). Board shows from either Mac which machine holds each seat.
 Checking a seat out moves its handoff to `closed/`, so the folder holds only open seats.
 
-**Board check-in.** Every seat checks in on its repo's channel, `<repo>/status`, when it
+**Board check-in and seat inbox.** Every seat checks in on its repo's channel, `<repo>/status`, when it
 starts (`board.py checkin`, backed by `board.mjs` and the pinned `@vercel/board@0.81.0` SDK),
 posts its state there, and checks out when it is closed. Check-in automatically creates the
 channel if missing and resumes any open thread for that seat across Mini and Air. Nested
@@ -101,7 +104,11 @@ card: each status rewrites it to the latest line and updates root labels only (n
 repeating `state=` on replies so channel filters stay accurate), while posting the line as a
 reply for history. A channel lists threads by when they started, and a reply doesn't move a
 thread, so a seat's first check-in or status on a new day closes its earlier card and starts
-a fresh one, carrying its handoff. Channel names are the repo's folder name in lowercase, with
+a fresh one, carrying its handoff. Any seat (especially `cos`) can check or wait on its
+native Board inbox via `board.py inbox --unread`, `board.py inbox --wait 30m`
+(for event-driven background wake when another seat or teammate mentions
+`@<principal-handle>/<seat>` or `@[actor-id]`), and
+`board.py inbox --mark-read <id>`. Channel names are the repo's folder name in lowercase, with
 any character other than a letter, digit, `_` or `-` turned into `-` (`My.App` posts to
 `my-app/status`), so folder names that differ only in case or punctuation share a channel:
 give them different names. Set `BOARD_URL` (or `BOARD_SCOPE`) in the `env` of
@@ -162,7 +169,8 @@ practical, and flagging slow-suite or scratch-test regressions.
 **Three hooks.** `git-destruction-guard.mjs` (`PreToolUse`) refuses working-tree-destroying
 git outside a worktree or scratch path. `after-compaction.mjs` (`SessionStart`) points a
 compacted seat back at its handoff and charter. `board-reminder.mjs` (`Stop`) reminds an
-active seat at most once an hour when it did real work without posting to Board.
+active seat at most once an hour when it did real work (including CoS orchestration such as
+`herdr pane run`, `gh pr merge`, or `gh run rerun`) without posting to Board.
 
 ---
 
@@ -388,7 +396,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-206 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+218 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names
