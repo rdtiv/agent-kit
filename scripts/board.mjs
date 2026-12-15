@@ -53,9 +53,9 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HANDOFFS = join(homedir(), "dev", "handoffs");
 
-const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--dry-run]
+const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--runtime <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--runtime <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--runtime <name>] [--if-open] [--dry-run]
        node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--force] [--stdout] [--dry-run]
        node ~/.claude/scripts/board.mjs inbox [--seat <name>] [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json] [--dry-run]
        node ~/.claude/scripts/board.mjs read [--channel <path>] [--label k=v] [--limit <n>] [--json] [--dry-run]
@@ -65,6 +65,15 @@ const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>
 
 Can also be invoked via the compatible shim: uv run python ~/.claude/scripts/board.py ...
 Board trouble never stops a seat: every command exits 0 and prints what went wrong.`;
+
+export function normalizeRuntime(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return null;
+  if (s === "claude" || s === "claude-code") return "claude";
+  if (s === "agy" || s === "antigravity" || s === "gemini") return "gemini";
+  if (s === "grok" || s === "grok-build") return "grok";
+  return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : null;
+}
 
 export function channelSlug(name) {
   const slug = String(name || "")
@@ -1158,7 +1167,52 @@ async function printRecentThreads(b, channel, limit = 8) {
   }
 }
 
+const PARSE_VALUE_FLAGS = new Set([
+  "--channel",
+  "--seat",
+  "--project",
+  "--role",
+  "--runtime",
+  "--launch-id",
+  "--expect-launch",
+  "--attach",
+  "--id",
+  "--limit",
+  "--label",
+  "--machine",
+  "--tier",
+  "--root",
+  "--cap",
+  "--repo",
+  "--os",
+  "--cli",
+  "--wait",
+  "--after",
+  "--mark-read",
+  "--older-than",
+  "--done-older-than",
+]);
+
+function expandEqualsFlags(rawArgv) {
+  const expanded = [];
+  for (const a of rawArgv) {
+    if (typeof a === "string" && a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 2) {
+        const flag = a.slice(0, eq);
+        if (PARSE_VALUE_FLAGS.has(flag)) {
+          expanded.push(flag, a.slice(eq + 1));
+          continue;
+        }
+      }
+    }
+    expanded.push(a);
+  }
+  return expanded;
+}
+
 function parseArgs(rawArgv) {
+  const argv = expandEqualsFlags(rawArgv);
   const args = [];
   const opts = {
     dry: false,
@@ -1171,6 +1225,12 @@ function parseArgs(rawArgv) {
     seat: null,
     project: null,
     role: null,
+    runtime: null,
+    launchId: null,
+    expectLaunch: null,
+    expectLaunchSupplied: false,
+    ifOpen: false,
+    keepHandoff: false,
     attach: null,
     id: null,
     limit: 20,
@@ -1191,8 +1251,8 @@ function parseArgs(rawArgv) {
     apply: false,
   };
 
-  for (let i = 0; i < rawArgv.length; i++) {
-    const a = rawArgv[i];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
     if (a === "--dry-run") {
       opts.dry = true;
     } else if (a === "--no-sync") {
@@ -1209,53 +1269,64 @@ function parseArgs(rawArgv) {
       opts.includeCos = true;
     } else if (a === "--apply") {
       opts.apply = true;
-    } else if (a === "--channel" && i + 1 < rawArgv.length) {
-      opts.channel = rawArgv[++i];
-    } else if (a === "--seat" && i + 1 < rawArgv.length) {
-      opts.seat = rawArgv[++i];
-    } else if (a === "--project" && i + 1 < rawArgv.length) {
-      opts.project = rawArgv[++i];
-    } else if (a === "--role" && i + 1 < rawArgv.length) {
-      opts.role = rawArgv[++i];
-    } else if (a === "--attach" && i + 1 < rawArgv.length) {
-      opts.attach = rawArgv[++i];
-    } else if (a === "--id" && i + 1 < rawArgv.length) {
-      opts.id = rawArgv[++i];
-    } else if (a === "--limit" && i + 1 < rawArgv.length) {
-      const n = Number.parseInt(rawArgv[++i], 10);
+    } else if (a === "--if-open") {
+      opts.ifOpen = true;
+    } else if (a === "--keep-handoff") {
+      opts.keepHandoff = true;
+    } else if (a === "--channel" && i + 1 < argv.length) {
+      opts.channel = argv[++i];
+    } else if (a === "--seat" && i + 1 < argv.length) {
+      opts.seat = argv[++i];
+    } else if (a === "--project" && i + 1 < argv.length) {
+      opts.project = argv[++i];
+    } else if (a === "--role" && i + 1 < argv.length) {
+      opts.role = argv[++i];
+    } else if (a === "--runtime" && i + 1 < argv.length) {
+      opts.runtime = argv[++i];
+    } else if (a === "--launch-id" && i + 1 < argv.length) {
+      opts.launchId = argv[++i];
+    } else if (a === "--expect-launch") {
+      opts.expectLaunchSupplied = true;
+      opts.expectLaunch = i + 1 < argv.length ? argv[++i] : "";
+    } else if (a === "--attach" && i + 1 < argv.length) {
+      opts.attach = argv[++i];
+    } else if (a === "--id" && i + 1 < argv.length) {
+      opts.id = argv[++i];
+    } else if (a === "--limit" && i + 1 < argv.length) {
+      const n = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(n) && n > 0) opts.limit = n;
-    } else if (a === "--label" && i + 1 < rawArgv.length) {
-      const kv = rawArgv[++i];
+    } else if (a === "--label" && i + 1 < argv.length) {
+      const kv = argv[++i];
       const eq = kv.indexOf("=");
       if (eq > 0) opts.labels[kv.slice(0, eq)] = kv.slice(eq + 1);
-    } else if (a === "--machine" && i + 1 < rawArgv.length) {
-      opts.machine = rawArgv[++i];
-    } else if (a === "--tier" && i + 1 < rawArgv.length) {
-      opts.tier = rawArgv[++i];
-    } else if (a === "--root" && i + 1 < rawArgv.length) {
-      opts.roots.push(rawArgv[++i]);
-    } else if (a === "--cap" && i + 1 < rawArgv.length) {
-      opts.caps.push(rawArgv[++i]);
-    } else if (a === "--repo" && i + 1 < rawArgv.length) {
-      opts.repo = rawArgv[++i];
-    } else if (a === "--os" && i + 1 < rawArgv.length) {
-      opts.os = rawArgv[++i];
-    } else if (a === "--cli" && i + 1 < rawArgv.length) {
-      opts.cli = rawArgv[++i];
+    } else if (a === "--machine" && i + 1 < argv.length) {
+      opts.machine = argv[++i];
+    } else if (a === "--tier" && i + 1 < argv.length) {
+      opts.tier = argv[++i];
+    } else if (a === "--root" && i + 1 < argv.length) {
+      opts.roots.push(argv[++i]);
+    } else if (a === "--cap" && i + 1 < argv.length) {
+      opts.caps.push(argv[++i]);
+    } else if (a === "--repo" && i + 1 < argv.length) {
+      opts.repo = argv[++i];
+    } else if (a === "--os" && i + 1 < argv.length) {
+      opts.os = argv[++i];
+    } else if (a === "--cli" && i + 1 < argv.length) {
+      opts.cli = argv[++i];
     } else if (a === "--wait") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.wait = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.wait = argv[++i];
       else opts.flagError = "--wait requires a duration value (e.g. 30m)";
     } else if (a === "--after") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.after = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.after = argv[++i];
       else opts.flagError = "--after requires a cursor value";
     } else if (a === "--mark-read") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.markRead = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.markRead = argv[++i];
       else opts.flagError = "--mark-read requires a thread or message ID";
     } else if (a === "--older-than") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.olderThan = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.olderThan = argv[++i];
       else opts.flagError = "--older-than requires a duration (e.g. 7d, 48h)";
     } else if (a === "--done-older-than") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.doneOlderThan = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.doneOlderThan = argv[++i];
       else opts.flagError = "--done-older-than requires a duration (e.g. 24h, 12h)";
     } else {
       args.push(a);
@@ -1264,31 +1335,90 @@ function parseArgs(rawArgv) {
   return { args, opts };
 }
 
+const VALID_LAUNCH_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function sanitizeLaunchId(raw) {
+  const s = String(raw || "").trim();
+  return VALID_LAUNCH_ID.test(s) ? s : null;
+}
+
+function resolveEffectiveLaunchId(opts, seat, runtime) {
+  if (opts?.launchId) return sanitizeLaunchId(opts.launchId);
+  if (runtime === "claude") return null;
+  const envSeat = String(process.env.AGENT_KIT_SEAT || "").trim();
+  if (envSeat && envSeat === seat) {
+    return sanitizeLaunchId(process.env.AGENT_KIT_LAUNCH_ID);
+  }
+  return null;
+}
+
 async function cmdCheckin(ctx) {
-  const { channel, seat, role, machine, tf, dry } = ctx;
+  const { opts, channel, seat, role, runtime, machine, tf, dry } = ctx;
   const me = { role, machine };
   const stamp = formatClock();
   const profile = profileSlug(seat);
   const text = cardText(seat, "working", "checked in", me);
+  const runtimeLabel = runtime && runtime !== "claude" ? runtime : null;
+  const launchId = resolveEffectiveLaunchId(opts, seat, runtime);
+  const baseLabels = {
+    state: "working",
+    seat,
+    machine,
+    ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+    ...(launchId ? { launch_id: launchId } : {}),
+  };
 
   if (dry) {
     console.log(`would lookup open thread in ${channel} for seat=${seat}`);
     console.log("would post a fresh card instead if the open one started on an earlier day");
     console.log(
-      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}`,
+      `would post ${channel} ${text} --as ${profile} labels=state=working,seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}${launchId ? `,launch_id=${launchId}` : ""}`,
     );
     console.log(`would read ${channel} --limit 8`);
     return;
   }
 
+  const emitJson = (payload) => {
+    if (opts.json) console.log(JSON.stringify(payload));
+  };
+
   const b = await openBoard();
-  if (!b) return;
+  if (!b) {
+    emitJson({ ok: false, error: "board not configured" });
+    return;
+  }
   const client = b.as(profile);
 
   const lookup = await findOpenSeatThreads(b, channel, seat);
   if (!lookup.ok) {
-    console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
+    if (opts.json) emitJson({ ok: false, error: `could not check open threads: ${errMsg(lookup.error)}` });
+    else console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
     return;
+  }
+  const expectLaunch = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied) {
+    if (!expectLaunch) {
+      if (opts.json) emitJson({ ok: false, error: "invalid --expect-launch value" });
+      else console.log("board: check-in skipped (invalid --expect-launch value)");
+      return;
+    }
+    if (lookup.threads.length > 0) {
+      const currentOwner = lookup.threads[0].message.labels?.launch_id || "";
+      if (currentOwner !== expectLaunch) {
+        if (opts.json) {
+          emitJson({
+            ok: false,
+            skipped: true,
+            error: `open thread owned by another launch (${currentOwner || "claude"})`,
+          });
+        } else {
+          console.log(
+            `board: ${seat} has an open thread owned by another session; skipping conditional check-in`,
+          );
+        }
+        return;
+      }
+    }
   }
   const today = lookup.threads.filter((t) => !startedBeforeToday(t.message));
   const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
@@ -1296,6 +1426,7 @@ async function cmdCheckin(ctx) {
   // today, the seat moves to a fresh card so it shows where new threads do.
   let openThreads = today.length > 0 ? [...today, ...earlier] : [];
   let threadId = null;
+  let action = "created";
   let scan = null;
   if (openThreads.length === 0 && earlier.length > 0) {
     scan = await scanEarlierCards(b, earlier, seat);
@@ -1306,15 +1437,26 @@ async function cmdCheckin(ctx) {
     try {
       const msg = await rollOverToFreshCard(client, channel, seat, me, earlier, scan, {
         text,
-        labels: { state: "working", seat, machine },
+        labels: baseLabels,
       });
       threadId = msg?.id || null;
+      action = "rolled_over";
       if (threadId) {
-        writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
+        writeThreadFile(tf, {
+          channel,
+          thread: threadId,
+          at: stamp,
+          role,
+          machine,
+          state: "working",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(launchId ? { launchId } : {}),
+        });
       }
-      console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
+      if (!opts.json) console.log(`board: ${seat} checked in on ${channel} (a fresh card for today)`);
     } catch (err) {
-      console.log(`board: check-in failed: ${errMsg(err)}`);
+      if (opts.json) emitJson({ ok: false, error: errMsg(err) });
+      else console.log(`board: check-in failed: ${errMsg(err)}`);
       return;
     }
   } else if (openThreads.length > 0) {
@@ -1322,10 +1464,22 @@ async function cmdCheckin(ctx) {
     const primaryThread = openThreads[0];
     const primary = primaryThread.message;
     threadId = primary.id;
+    action = "resumed";
     const prevLabels = primary.labels || {};
     const labelSet = {};
+    const labelUnset = [];
     if (prevLabels.state !== "working") labelSet.state = "working";
     if (prevLabels.machine !== machine) labelSet.machine = machine;
+    if (runtimeLabel && prevLabels.runtime !== runtimeLabel) {
+      labelSet.runtime = runtimeLabel;
+    } else if (runtime === "claude" && prevLabels.runtime) {
+      labelUnset.push("runtime");
+    }
+    if (launchId && prevLabels.launch_id !== launchId) {
+      labelSet.launch_id = launchId;
+    } else if (!launchId && runtime === "claude" && prevLabels.launch_id) {
+      labelUnset.push("launch_id");
+    }
 
     // Preserve any newer handoff from duplicate open threads BEFORE superseding them.
     const dups = openThreads.slice(1);
@@ -1337,7 +1491,7 @@ async function cmdCheckin(ctx) {
       ]);
       if (primaryScan.incomplete || dupScan.incomplete) {
         canCloseDups = false;
-        console.log("board: could not inspect all open threads for handoffs; leaving duplicates open");
+        if (!opts.json) console.log("board: could not inspect all open threads for handoffs; leaving duplicates open");
       } else {
         const primaryHandoff = primaryScan.best;
         const dupHandoff = dupScan.best;
@@ -1351,13 +1505,16 @@ async function cmdCheckin(ctx) {
     // Write primary labels FIRST and verify success before closing any duplicate thread
     // so a carried-forward handoff pointer is never lost if primary labeling fails.
     let labelOk = true;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       try {
-        await client.label(threadId, { set: labelSet });
+        const labelPatch = {};
+        if (Object.keys(labelSet).length > 0) labelPatch.set = labelSet;
+        if (labelUnset.length > 0) labelPatch.unset = labelUnset;
+        await client.label(threadId, labelPatch);
       } catch (err) {
         labelOk = false;
         canCloseDups = false;
-        console.log(`board: resumed with warning: ${errMsg(err)}`);
+        if (!opts.json) console.log(`board: resumed with warning: ${errMsg(err)}`);
       }
     }
 
@@ -1376,10 +1533,13 @@ async function cmdCheckin(ctx) {
     }
     const results = await Promise.allSettled(ops);
     const failed = results.find((r) => r.status === "rejected");
-    if (failed) {
+    if (failed && !opts.json) {
       console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
     }
     const recordedState = labelOk ? "working" : prevLabels.state || "working";
+    const recordedRuntime =
+      runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
+    const recordedLaunchId = labelOk ? launchId : prevLabels.launch_id || null;
     writeThreadFile(tf, {
       channel,
       thread: threadId,
@@ -1387,32 +1547,70 @@ async function cmdCheckin(ctx) {
       role,
       machine,
       state: recordedState,
+      ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
+      ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
     });
+    if (opts.json) {
+      emitJson({
+        ok: labelOk,
+        seat,
+        channel,
+        thread: threadId,
+        threadFile: tf,
+        action,
+        ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
+        ...(labelOk ? {} : { error: "could not update primary labels" }),
+      });
+      return;
+    }
     console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
   } else {
     try {
       const msg = await client.post(channel, {
         text,
-        labels: { state: "working", seat, machine },
+        labels: baseLabels,
       });
       threadId = msg?.id || null;
       if (threadId) {
-        writeThreadFile(tf, { channel, thread: threadId, at: stamp, role, machine, state: "working" });
-      } else {
+        writeThreadFile(tf, {
+          channel,
+          thread: threadId,
+          at: stamp,
+          role,
+          machine,
+          state: "working",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(launchId ? { launchId } : {}),
+        });
+      } else if (!opts.json) {
         console.log("board: the check-in posted, but its id was missing; status posts will start new threads");
       }
-      console.log(`board: ${seat} checked in on ${channel}`);
+      if (!opts.json) console.log(`board: ${seat} checked in on ${channel}`);
     } catch (err) {
-      console.log(`board: check-in failed: ${errMsg(err)}`);
+      if (opts.json) emitJson({ ok: false, error: errMsg(err) });
+      else console.log(`board: check-in failed: ${errMsg(err)}`);
       return;
     }
+  }
+
+  if (opts.json) {
+    emitJson({
+      ok: Boolean(threadId),
+      seat,
+      channel,
+      thread: threadId,
+      threadFile: tf,
+      action,
+      ...(launchId ? { launchId } : {}),
+    });
+    return;
   }
 
   await printRecentThreads(b, channel, 8);
 }
 
 async function cmdStatus(ctx) {
-  const { args, opts, channel, home, elsewhere, seat, role, machine, known, tf, dry } = ctx;
+  const { args, opts, channel, home, elsewhere, seat, role, runtime, machine, known, tf, dry } = ctx;
   const state = args[1] || "";
   const line = args[2] || "";
   if (!STATES.has(state) || !line) {
@@ -1455,6 +1653,8 @@ async function cmdStatus(ctx) {
   }
 
   const info = { role: known.role || role, machine: known.machine || machine };
+  const effectiveRuntime = runtime || normalizeRuntime(known.runtime);
+  const runtimeLabel = effectiveRuntime && effectiveRuntime !== "claude" ? effectiveRuntime : null;
   const card = cardText(seat, state, line, info);
   let threadId = known.thread || null;
 
@@ -1466,6 +1666,7 @@ async function cmdStatus(ctx) {
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       const labelKeys = [];
       if (known.state !== state) labelKeys.push(`state=${state}`);
+      if (runtimeLabel && known.runtime !== runtimeLabel) labelKeys.push(`runtime=${runtimeLabel}`);
       if (attachFile && basename(attachFile) === `${seatFileSlug(seat)}.md`) {
         labelKeys.push("handoff_att=<uploaded>", "handoff_at=<timestamp>");
       }
@@ -1474,9 +1675,15 @@ async function cmdStatus(ctx) {
       }
     } else {
       console.log(
-        `would post ${home} ${card} --as ${profile} labels=state=${state},seat=${seat},machine=${machine}`,
+        `would post ${home} ${card} --as ${profile} labels=state=${state},seat=${seat},machine=${machine}${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
       );
     }
+    return;
+  }
+
+  const explicitExpect = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied && !explicitExpect) {
+    console.log("board: invalid --expect-launch value; skipping status");
     return;
   }
 
@@ -1484,24 +1691,45 @@ async function cmdStatus(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
+  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
+  const guardLaunchId = explicitExpect || (!opts.launchId ? envLaunchId : null);
+
   // Verify the live open thread on Board so a stale local cache from another Mac's
   // checkout/checkin never writes onto a closed thread or leaves the active root stale.
   let prevState = known.state || null;
   let remoteMachine = null;
+  let remoteRuntime = null;
+  let remoteLaunchId = null;
   const lookup = await findOpenSeatThreads(b, home, seat);
+  let ownedThreads = lookup.ok ? lookup.threads : [];
   if (lookup.ok) {
-    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+    if (guardLaunchId && lookup.threads.length > 0) {
+      ownedThreads = lookup.threads.filter(
+        (t) => (t.message.labels?.launch_id || "") === guardLaunchId,
+      );
+      if (ownedThreads.length === 0) {
+        console.log(
+          `board: status skipped (${seat} is currently owned by another session, not launch ${guardLaunchId})`,
+        );
+        return;
+      }
+    }
+    const liveMatch = threadId ? ownedThreads.find((t) => t.message.id === threadId) : null;
     if (liveMatch) {
       prevState = liveMatch.message.labels?.state || null;
       remoteMachine = liveMatch.message.labels?.machine || null;
-    } else if (lookup.threads.length > 0) {
-      const live = lookup.threads[0].message;
+      remoteRuntime = liveMatch.message.labels?.runtime || null;
+      remoteLaunchId = liveMatch.message.labels?.launch_id || null;
+    } else if (ownedThreads.length > 0) {
+      const live = ownedThreads[0].message;
       threadId = live.id;
       prevState = live.labels?.state || null;
       remoteMachine = live.labels?.machine || null;
+      remoteRuntime = live.labels?.runtime || null;
+      remoteLaunchId = live.labels?.launch_id || null;
       info.machine = machine;
     } else {
-      // Cached thread was closed elsewhere; start a fresh open thread.
+      // Cached thread was closed elsewhere (or offline startup); start a fresh open thread.
       threadId = null;
       prevState = null;
       info.machine = machine;
@@ -1516,16 +1744,18 @@ async function cmdStatus(ctx) {
   let rollFrom = null;
   let rollScan = null;
   if (threadId && state !== "off") {
-    const liveRoot = lookup.threads.find((t) => t.message.id === threadId)?.message;
+    const liveRoot = ownedThreads.find((t) => t.message.id === threadId)?.message;
     if (liveRoot && startedBeforeToday(liveRoot)) {
-      const todayCard = lookup.threads.find((t) => !startedBeforeToday(t.message))?.message;
+      const todayCard = ownedThreads.find((t) => !startedBeforeToday(t.message))?.message;
       if (todayCard) {
-        // Another Mac already started today's card: post there.
+        // Another Mac (or same owner) already started today's card: post there.
         threadId = todayCard.id;
         prevState = todayCard.labels?.state || null;
         remoteMachine = todayCard.labels?.machine || null;
+        remoteRuntime = todayCard.labels?.runtime || null;
+        remoteLaunchId = todayCard.labels?.launch_id || null;
       } else {
-        const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
+        const earlier = ownedThreads.filter((t) => startedBeforeToday(t.message));
         rollScan = await scanEarlierCards(b, earlier, seat);
         if (rollScan) {
           rollFrom = earlier;
@@ -1535,6 +1765,11 @@ async function cmdStatus(ctx) {
       }
     }
   }
+
+  const carriedLaunchId =
+    effectiveRuntime === "claude"
+      ? null
+      : envLaunchId || sanitizeLaunchId(remoteLaunchId) || sanitizeLaunchId(known.launchId);
 
   const liveCard = cardText(seat, state, line, info);
 
@@ -1556,7 +1791,13 @@ async function cmdStatus(ctx) {
   const isSeatHandoff = Boolean(uploaded && uploaded.name === `${seatFileSlug(seat)}.md`);
 
   if (!threadId) {
-    const labels = { state, seat, machine };
+    const labels = {
+      state,
+      seat,
+      machine,
+      ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+      ...(carriedLaunchId ? { launch_id: carriedLaunchId } : {}),
+    };
     if (isSeatHandoff) {
       labels.handoff_att = uploaded.id;
       labels.handoff_at = new Date().toISOString();
@@ -1580,6 +1821,8 @@ async function cmdStatus(ctx) {
           role: info.role,
           machine,
           state,
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(carriedLaunchId ? { launchId: carriedLaunchId } : {}),
         });
       }
       if (isSeatHandoff && attachBuf) {
@@ -1605,8 +1848,19 @@ async function cmdStatus(ctx) {
   };
 
   const labelSet = {};
+  const labelUnset = [];
   if (prevState !== state) labelSet.state = state;
   if (remoteMachine && remoteMachine !== machine) labelSet.machine = machine;
+  if (runtimeLabel && remoteRuntime !== runtimeLabel) {
+    labelSet.runtime = runtimeLabel;
+  } else if (effectiveRuntime === "claude" && remoteRuntime) {
+    labelUnset.push("runtime");
+  }
+  if (envLaunchId && (!remoteLaunchId || (opts.launchId && remoteLaunchId !== envLaunchId))) {
+    labelSet.launch_id = envLaunchId;
+  } else if (effectiveRuntime === "claude" && remoteLaunchId) {
+    labelUnset.push("launch_id");
+  }
 
   let labelOk = true;
   if (uploaded) {
@@ -1624,9 +1878,12 @@ async function cmdStatus(ctx) {
     }
     const updateOps = [client.edit(threadId, liveCard)];
     let labelIdx = -1;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       labelIdx = updateOps.length;
-      updateOps.push(client.label(threadId, { set: labelSet }));
+      const patch = {};
+      if (Object.keys(labelSet).length > 0) patch.set = labelSet;
+      if (labelUnset.length > 0) patch.unset = labelUnset;
+      updateOps.push(client.label(threadId, patch));
     }
     const settled = await Promise.allSettled(updateOps);
     if (labelIdx !== -1 && settled[labelIdx].status === "rejected") {
@@ -1648,9 +1905,12 @@ async function cmdStatus(ctx) {
     // No attachment: run reply, card edit, and conditional label update in parallel.
     const ops = [client.reply(threadId, replyOpts), client.edit(threadId, liveCard)];
     let labelIdx = -1;
-    if (Object.keys(labelSet).length > 0) {
+    if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       labelIdx = ops.length;
-      ops.push(client.label(threadId, { set: labelSet }));
+      const patch = {};
+      if (Object.keys(labelSet).length > 0) patch.set = labelSet;
+      if (labelUnset.length > 0) patch.unset = labelUnset;
+      ops.push(client.label(threadId, patch));
     }
     const settled = await Promise.allSettled(ops);
     if (settled[0].status === "rejected") {
@@ -1667,6 +1927,14 @@ async function cmdStatus(ctx) {
     }
   }
 
+  const recordedRuntime =
+    runtimeLabel || (effectiveRuntime === "claude" ? null : normalizeRuntime(remoteRuntime));
+  const recordedLaunchId =
+    effectiveRuntime === "claude"
+      ? null
+      : labelOk
+        ? sanitizeLaunchId(labelSet.launch_id || remoteLaunchId || carriedLaunchId)
+        : sanitizeLaunchId(remoteLaunchId || known.launchId);
   writeThreadFile(tf, {
     channel: home,
     thread: threadId,
@@ -1674,6 +1942,8 @@ async function cmdStatus(ctx) {
     role: info.role,
     machine,
     state: labelOk ? state : prevState || known.state || "working",
+    ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
+    ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
   });
   console.log(`board: ${state} posted`);
 }
@@ -1696,7 +1966,7 @@ function archiveLocalHandoff(project, seat) {
 }
 
 async function cmdCheckout(ctx) {
-  const { args, channel, home, elsewhere, project, seat, role, machine, known, tf, dry } = ctx;
+  const { args, opts, channel, home, elsewhere, project, seat, role, runtime, machine, known, tf, dry } = ctx;
   if (elsewhere) {
     console.log(`board: check-out is on the seat's own thread; ${channel} is left as it is`);
   }
@@ -1704,6 +1974,8 @@ async function cmdCheckout(ctx) {
   const stamp = formatClock();
   const profile = profileSlug(seat);
   const info = { role: known.role || role, machine: known.machine || machine };
+  const effectiveRuntime = runtime || normalizeRuntime(known.runtime);
+  const runtimeLabel = effectiveRuntime && effectiveRuntime !== "claude" ? effectiveRuntime : null;
   const card = cardText(seat, "off", line, info);
   let threadId = known.thread || null;
 
@@ -1712,8 +1984,12 @@ async function cmdCheckout(ctx) {
       console.log(`would reply ${threadId} [${seat}] ${line} · ${stamp} --as ${profile}`);
       console.log(`would edit ${threadId} ${card} --as ${profile}`);
       console.log(`would label ${threadId} state=off closed=true --as ${profile}`);
+    } else if (opts.ifOpen) {
+      console.log(`would skip checkout for ${seat} on ${home} if no open thread exists (--if-open)`);
     } else {
-      console.log(`would post ${home} ${card} --as ${profile} labels=state=off,seat=${seat},closed=true`);
+      console.log(
+        `would post ${home} ${card} --as ${profile} labels=state=off,seat=${seat},closed=true${runtimeLabel ? `,runtime=${runtimeLabel}` : ""}`,
+      );
     }
     return;
   }
@@ -1722,27 +1998,52 @@ async function cmdCheckout(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
+  const explicitExpect = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied && !explicitExpect) {
+    console.log("board: invalid --expect-launch value; skipping checkout");
+    return;
+  }
+  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
+  const expectLaunch = explicitExpect || (!opts.launchId ? envLaunchId : null);
   let extraOpen = [];
+  let otherOpenCount = 0;
+  const closedThreadIds = new Set();
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
-    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
-    if (liveMatch) {
-      extraOpen = lookup.threads.filter((t) => t.message.id !== threadId);
-    } else if (lookup.threads.length > 0) {
-      threadId = lookup.threads[0].message.id;
-      extraOpen = lookup.threads.slice(1);
-    } else if (threadId) {
-      // Locally cached thread was already closed on another Mac.
-      try {
-        unlinkSync(tf);
-      } catch {
-        // already absent
+    if (expectLaunch) {
+      const owned = lookup.threads.filter((t) => (t.message.labels?.launch_id || "") === expectLaunch);
+      otherOpenCount = lookup.threads.length - owned.length;
+      if (owned.length === 0) {
+        console.log(
+          `board: ${seat} has no open thread owned by launch ${expectLaunch}; skipping checkout`,
+        );
+        return;
       }
-      archiveLocalHandoff(project, seat);
-      console.log(`board: ${seat} already checked out`);
-      return;
+      threadId = owned[0].message.id;
+      extraOpen = owned.slice(1);
     } else {
-      threadId = null;
+      const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+      if (liveMatch) {
+        extraOpen = lookup.threads.filter((t) => t.message.id !== threadId);
+      } else if (lookup.threads.length > 0) {
+        threadId = lookup.threads[0].message.id;
+        extraOpen = lookup.threads.slice(1);
+      } else if (threadId) {
+        // Locally cached thread was already closed on another Mac.
+        try {
+          unlinkSync(tf);
+        } catch {
+          // already absent
+        }
+        archiveLocalHandoff(project, seat);
+        console.log(`board: ${seat} already checked out`);
+        return;
+      } else if (opts.ifOpen) {
+        console.log(`board: ${seat} has no open thread; nothing to check out`);
+        return;
+      } else {
+        threadId = null;
+      }
     }
   } else {
     console.log(`board: check-out skipped (could not verify open threads: ${errMsg(lookup.error)})`);
@@ -1784,11 +2085,19 @@ async function cmdCheckout(ctx) {
     if (replyRes.status === "rejected") {
       console.log(`board: check-out closed the thread, but the reply failed: ${errMsg(replyRes.reason)}`);
     }
+    closedThreadIds.add(threadId);
+    for (const dup of extraOpen) closedThreadIds.add(dup.message.id);
   } else {
     try {
       await client.post(home, {
         text: card,
-        labels: { state: "off", seat, machine, closed: "true" },
+        labels: {
+          state: "off",
+          seat,
+          machine,
+          closed: "true",
+          ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+        },
       });
     } catch (err) {
       console.log(`board: check-out failed: ${errMsg(err)}`);
@@ -1796,17 +2105,30 @@ async function cmdCheckout(ctx) {
     }
   }
 
-  try {
-    unlinkSync(tf);
-  } catch {
-    // already absent
+  const tfExists = existsSync(tf);
+  const latestLocal = tfExists ? readThreadFile(tf) : {};
+  const localMatchesClosed =
+    latestLocal.launchId === expectLaunch &&
+    Boolean(latestLocal.thread) &&
+    closedThreadIds.has(latestLocal.thread);
+  const canCleanLocal =
+    !expectLaunch ||
+    (otherOpenCount === 0 && closedThreadIds.size > 0 && (localMatchesClosed || !tfExists));
+  if (canCleanLocal) {
+    try {
+      unlinkSync(tf);
+    } catch {
+      // already absent
+    }
+    try {
+      unlinkSync(handoffMetaFile(project, seat));
+    } catch {
+      // already absent
+    }
+    if (!opts.keepHandoff) {
+      archiveLocalHandoff(project, seat);
+    }
   }
-  try {
-    unlinkSync(handoffMetaFile(project, seat));
-  } catch {
-    // already absent
-  }
-  archiveLocalHandoff(project, seat);
   console.log(`board: ${seat} checked out`);
 }
 
@@ -3017,7 +3339,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
     return;
   }
 
-  const seat = opts.seat;
+  const seat = opts.seat || process.env.AGENT_KIT_SEAT?.trim() || null;
   if (!seat) {
     const msg = "board: this session has no seat name, so it does not check in. Run /rename <seat> first.";
     logWarn(opts, msg);
@@ -3025,7 +3347,8 @@ export async function main(rawArgv = process.argv.slice(2)) {
     return;
   }
 
-  const role = opts.role || "session";
+  const role = opts.role || process.env.AGENT_KIT_ROLE?.trim() || "session";
+  const runtime = normalizeRuntime(opts.runtime || process.env.AGENT_KIT_RUNTIME);
   const machine = machineName();
   const tf = threadFile(project, seat);
   const saved = readThreadFile(tf);
@@ -3039,6 +3362,7 @@ export async function main(rawArgv = process.argv.slice(2)) {
     project,
     seat,
     role,
+    runtime,
     machine,
     channel,
     explicit,

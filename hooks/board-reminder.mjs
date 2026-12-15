@@ -57,6 +57,10 @@ function boardConfigured(home) {
   return authPaths.some((p) => existsSync(p));
 }
 
+// Grok Build scans Claude settings.json hooks; its Stop event is passive and uses a different payload.
+// Check before reading stdin so an open pipe never stalls Grok teardown.
+if (process.env.GROK_HOOK_EVENT) quiet();
+
 let input;
 try {
   input = JSON.parse(readFileSync(0, "utf8") || "{}");

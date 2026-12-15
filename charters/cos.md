@@ -21,6 +21,7 @@ You coordinate one project's team. You write no product code.
   Close a seat whose work is done.
 - **Open seats yourself**, up to the project's cap on seats running at once, and each one checks in on Board as it starts. Past the cap, ask the owner once.
   - Open a seat: `herdr tab create --cwd <repo> --label <seat>`, then `herdr pane run <pane> seat <role> <seat>` (or `claude --agent <role> -n <seat>`), with the seat's name from `catalogue.md` (`<project>-dev2` for a second dev).
+  - For Antigravity (`agy`) or Grok Build (`grok`) seats, name the seat by role the same way and pass `--runtime agy` or `--runtime grok` interactively (never headless `-p`): e.g. `herdr pane run <pane> seat review <project>-review2 --runtime agy` or `herdr pane run <pane> seat dev <project>-dev2 --runtime grok`. `seat` exports `AGENT_KIT_SEAT`/`AGENT_KIT_ROLE`/`AGENT_KIT_RUNTIME`, checks in on Board with `runtime=gemini|grok`, primes the interactive TUI, and checks out cleanly on exit.
   - A new folder shows a trust screen once.
 - **Route the work** with a brief file per piece of work: the goal, the files, what done means, and "open the PR, report back, don't merge". A message points to the brief; it never replaces it.
 - **Run the gate.** Merge when all of these hold:

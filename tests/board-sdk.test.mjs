@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import {
@@ -50,6 +50,7 @@ const {
   extractLatestLifecycleLabelMs,
   verifyLifecycleFreshness,
   evaluateSweepCandidates,
+  normalizeRuntime,
 } = await import(pathToFileURL(BOARD_MJS).href);
 const {
   MAX_CAPABILITIES,
@@ -1030,8 +1031,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
   check("profileSlug supports @vercel/board@0.81.0 nested `/` paths (<= 128 chars) and seatFileSlug stays flat", () => {
     assert.equal(profileSlug("app-cos"), "app-cos");
     assert.equal(profileSlug("123"), "s-123");
-    assert.equal(profileSlug("jamak-fabric/cos"), "jamak-fabric/cos");
-    assert.equal(profileSlug("jamak-fabric/agy_review"), "jamak-fabric/agy_review");
+    assert.equal(profileSlug("acme-app/cos"), "acme-app/cos");
+    assert.equal(profileSlug("acme-app/agy_review"), "acme-app/agy_review");
     assert.equal(profileSlug("123/456"), "s-123/456");
     assert.equal(profileSlug("---/dev"), "seat/dev");
     const longNested = `proj/${"a".repeat(120)}_tail`;
@@ -1041,8 +1042,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       "app-cos",
       "123",
       "",
-      "jamak-fabric/cos",
-      "jamak-fabric/agy_review",
+      "acme-app/cos",
+      "acme-app/agy_review",
       "123/456",
       "---/dev",
       longNested,
@@ -1050,7 +1051,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       assert.match(profileSlug(sample), PROFILE_NAME_081, `invalid 0.81.0 profileSlug for ${sample}`);
     }
     assert.equal(seatFileSlug("app-cos"), "app-cos");
-    assert.equal(seatFileSlug("jamak-fabric/agy-review"), "jamak-fabric--agy-review");
+    assert.equal(seatFileSlug("acme-app/agy-review"), "acme-app--agy-review");
     assert.equal(seatFileSlug("../escape/dev"), "escape--dev");
     assert.equal(seatFileSlug(".foo"), "foo");
     assert.equal(seatFileSlug("."), "seat");
@@ -1361,7 +1362,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
   const regMini = JSON.parse(
     await runBoard(
       scanHome,
-      ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+      ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
       isoEnv,
     ),
   );
@@ -1929,6 +1930,703 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     });
   }
 
+  // 18e. Multi-runtime seat lifecycle (`runtime=gemini|grok`), env-var identity, `checkout --if-open`,
+  // seat-launch --runtime agy/grok end-to-end, and runtime lifecycle hooks (runs on ALL Node versions).
+  {
+    const rtHome = join(scratch, "rt-mock-home");
+    const rtRepo = join(scratch, "rt-mock-repo");
+    mkdirSync(join(rtHome, ".claude", "scripts"), { recursive: true });
+    mkdirSync(rtRepo, { recursive: true });
+    await execFileAsync("git", ["init", "-q"], { cwd: rtRepo });
+    const rtChan = "rt-mock-repo/status";
+
+    await runBoard(rtHome, ["checkin", "--channel", rtChan, "--project", "rt-mock-repo"], {
+      AGENT_KIT_SEAT: "rm-review2",
+      AGENT_KIT_ROLE: "review",
+      AGENT_KIT_RUNTIME: "agy",
+    });
+    await runBoard(rtHome, ["status", "working", "reviewing PR #5", "--project", "rt-mock-repo"], {
+      AGENT_KIT_SEAT: "rm-review2",
+      AGENT_KIT_ROLE: "review",
+      AGENT_KIT_RUNTIME: "gemini",
+    });
+    const r1 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // Switching seat to claude unsets `runtime` label.
+    await runBoard(rtHome, [
+      "checkin",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--role",
+      "review",
+      "--runtime",
+      "claude",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const r2 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // `checkout --if-open` closes once and is a no-op on repeat (no ghost off card).
+    const c1 = await runBoard(rtHome, [
+      "checkout",
+      "done",
+      "--if-open",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const c2 = await runBoard(rtHome, [
+      "checkout",
+      "done",
+      "--if-open",
+      "--channel",
+      rtChan,
+      "--seat",
+      "rm-review2",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const r3 = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // End-to-end `seat-launch.mjs --runtime agy` with fake binary: pre-checkin -> env -> exit checkout.
+    const fakeEnvLog = join(scratch, "rt-mock-agy.env");
+    const fakeAgy = join(scratch, "rt-mock-agy.sh");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_CHECKIN_AT" "$1" > "$FAKE_ENV_LOG"
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "rm-agy2", "--runtime", "agy", "--cwd", rtRepo],
+      {
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_AGY_BIN: fakeAgy,
+          FAKE_ENV_LOG: fakeEnvLog,
+        },
+      },
+    );
+    const agyEnv = readFileSync(fakeEnvLog, "utf8");
+    const rAgy = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    // Grok SessionStart (stale AGENT_KIT_CHECKIN_AT re-checks in) + SessionEnd (closes with --if-open).
+    const { stdout: grokStartOut } = await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+      {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-grok2",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+          GROK_HOOK_EVENT: "SessionStart",
+        },
+      },
+    );
+    const rGrokOpen = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-grok2",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        GROK_HOOK_EVENT: "SessionEnd",
+      },
+    });
+    const rGrokClosed = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
+
+    check("multi-runtime lifecycle, checkout --if-open, seat-launch --runtime agy, and Grok hooks work end-to-end", () => {
+      assert.equal(normalizeRuntime("agy"), "gemini");
+      assert.equal(normalizeRuntime("antigravity"), "gemini");
+      assert.equal(normalizeRuntime("gemini"), "gemini");
+      assert.equal(normalizeRuntime("grok"), "grok");
+      assert.equal(normalizeRuntime("claude"), "claude");
+      assert.equal(normalizeRuntime("claude-code"), "claude");
+      assert.equal(normalizeRuntime(""), null);
+      assert.equal(normalizeRuntime("bad runtime!"), null);
+
+      const t1 = r1.threads.find((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(t1.message.labels.runtime, "gemini");
+      assert.equal(t1.message.labels.state, "working");
+
+      const t2 = r2.threads.find((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(t2.message.labels.runtime, undefined);
+
+      assert.match(c1, /checked out/);
+      assert.match(c2, /no open thread; nothing to check out/);
+      const rmReviewThreads = r3.threads.filter((t) => t.message.labels.seat === "rm-review2");
+      assert.equal(rmReviewThreads.length, 1);
+      assert.equal(rmReviewThreads[0].message.labels.state, "off");
+      assert.equal(rmReviewThreads[0].message.labels.closed, "true");
+
+      assert.match(agyEnv, /SEAT=rm-agy2/);
+      assert.match(agyEnv, /ROLE=review/);
+      assert.match(agyEnv, /RUNTIME=gemini/);
+      assert.match(agyEnv, /CHECKIN_AT=\d+/);
+      assert.match(agyEnv, /ARG1=-i/);
+      const agyT = rAgy.threads.find((t) => t.message.labels.seat === "rm-agy2");
+      assert.ok(agyT, "seat-launch --runtime agy must check in rm-agy2");
+      assert.equal(agyT.message.labels.runtime, "gemini");
+      assert.equal(agyT.message.labels.state, "off");
+      assert.equal(agyT.message.labels.closed, "true");
+
+      assert.equal(grokStartOut.trim(), "");
+      const grokOpenT = rGrokOpen.threads.find((t) => t.message.labels.seat === "rm-grok2");
+      assert.ok(grokOpenT, "stale AGENT_KIT_CHECKIN_AT must trigger SessionStart re-checkin");
+      assert.equal(grokOpenT.message.labels.runtime, "grok");
+      assert.equal(grokOpenT.message.labels.state, "working");
+      const grokClosedT = rGrokClosed.threads.find((t) => t.message.labels.seat === "rm-grok2");
+      assert.equal(grokClosedT.message.labels.state, "off");
+      assert.equal(grokClosedT.message.labels.closed, "true");
+    });
+
+    // 18b. Hardening regressions: fake grok launch, missing binary preflight, launch-id ownership,
+    // subagent SessionEnd ignore, quick /new reopen within 30s, board.py Claude runtime clear,
+    // and non-blocking board-reminder.mjs under GROK_HOOK_EVENT.
+    const fakeGrokLog = join(scratch, "rt-mock-grok.env");
+    const fakeGrok = join(scratch, "rt-mock-grok.sh");
+    writeFileSync(
+      fakeGrok,
+      `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_LAUNCH_ID" "$AGENT_KIT_THREAD_FILE" "$1" > "$FAKE_GROK_LOG"
+`,
+    );
+    chmodSync(fakeGrok, 0o755);
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "dev", "rm-grok-e2e", "--runtime", "grok", "--cwd", rtRepo],
+      {
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_GROK_BIN: fakeGrok,
+          FAKE_GROK_LOG: fakeGrokLog,
+        },
+      },
+    );
+    const grokE2eEnv = readFileSync(fakeGrokLog, "utf8");
+    const rGrokE2e = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Missing binary must fail BEFORE pre-launch checkin (zero ghost thread).
+    let missingBinExit = 0;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "rm-ghost", "--runtime", "agy", "--cwd", rtRepo],
+        {
+          env: {
+            ...process.env,
+            HOME: rtHome,
+            BOARD_URL: boardUrl,
+            BOARD_TOKEN: "test-token",
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_AGY_BIN: "/no/such/agy-binary-anywhere",
+          },
+        },
+      );
+    } catch (err) {
+      missingBinExit = err.code ?? 1;
+    }
+    const rGhost = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Stale pane exit with old launch_id must NOT close newer launch's thread or archive handoff.
+    const handoffDir = join(rtHome, "dev", "handoffs", "rt-mock-repo");
+    mkdirSync(handoffDir, { recursive: true });
+    const handoffPath = join(handoffDir, "rm-relaunch.md");
+    writeFileSync(handoffPath, "# Active handoff for relaunch B\n");
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-relaunch",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA111",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-relaunch",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchB222",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const staleCheckoutOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat",
+      "rm-relaunch",
+      "--expect-launch",
+      "launchA111",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const rRelaunch = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+    const handoffSurvivedStaleExit = existsSync(handoffPath);
+
+    // Grok subagent SessionEnd must NOT close parent seat's open thread.
+    const subagentEndRes = await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-relaunch",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_LAUNCH_ID: "launchB222",
+          GROK_HOOK_EVENT: "SessionEnd",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.on("error", rejectPromise);
+      child.on("exit", (code) => resolvePromise(code));
+      child.stdin.end(JSON.stringify({ subagentType: "explore", reason: "shutdown" }));
+    });
+    const rAfterSubagent = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Quick /new within 30s: SessionEnd deletes threadFile, then SessionStart reopens seat!
+    const quickThreadFile = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-relaunch.json");
+    assert.ok(existsSync(quickThreadFile), "precondition: threadFile exists before /new");
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchB222",
+        GROK_HOOK_EVENT: "SessionEnd",
+      },
+    });
+    const threadFileGoneAfterEnd = !existsSync(quickThreadFile);
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchB222",
+        AGENT_KIT_CHECKIN_AT: String(Date.now()),
+        AGENT_KIT_THREAD_FILE: quickThreadFile,
+        GROK_HOOK_EVENT: "SessionStart",
+      },
+    });
+    const rAfterQuickNew = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // Real board.py Claude checkin (no --runtime flag, Claude session file on disk) clears stale runtime=gemini.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-claude-swap",
+      "--role",
+      "review",
+      "--runtime",
+      "gemini",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const sessionsDir = join(rtHome, ".claude", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(
+      join(sessionsDir, `${process.pid}.json`),
+      JSON.stringify({
+        pid: process.pid,
+        cwd: rtRepo,
+        name: "rm-claude-swap",
+        nameSource: "user",
+        sessionId: "sess-claude-swap",
+      }),
+    );
+    await execFileAsync("python3", [join(REPO_DIR, "scripts", "board.py"), "checkin"], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+      },
+    });
+    const rAfterClaudeSwap = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // board-reminder.mjs under GROK_HOOK_EVENT exits immediately even with an open stdin pipe.
+    const reminderTimingMs = await new Promise((resolvePromise, rejectPromise) => {
+      const startedAt = Date.now();
+      const child = spawn(process.execPath, [join(REPO_DIR, "hooks", "board-reminder.mjs")], {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          GROK_HOOK_EVENT: "Stop",
+          BOARD_URL: "http://127.0.0.1:1",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectPromise(new Error("board-reminder.mjs hung waiting on open stdin under GROK_HOOK_EVENT"));
+      }, 3000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) rejectPromise(new Error(`unexpected exit ${code}`));
+        else resolvePromise(Date.now() - startedAt);
+      });
+      // Intentionally leave child.stdin open!
+    });
+
+    check("multi-runtime hardening: grok launcher, missing-bin preflight, launch-id ownership, subagent ignore, quick /new, Claude runtime clear, non-blocking Grok reminder", () => {
+      assert.match(grokE2eEnv, /SEAT=rm-grok-e2e/);
+      assert.match(grokE2eEnv, /ROLE=dev/);
+      assert.match(grokE2eEnv, /RUNTIME=grok/);
+      assert.match(grokE2eEnv, /LAUNCH_ID=[a-f0-9]{12}/);
+      assert.match(grokE2eEnv, /ARG1=--rules/);
+      const grokE2eT = rGrokE2e.threads.find((t) => t.message.labels.seat === "rm-grok-e2e");
+      assert.ok(grokE2eT, "seat-launch --runtime grok must check in rm-grok-e2e");
+      assert.equal(grokE2eT.message.labels.runtime, "grok");
+      assert.equal(grokE2eT.message.labels.state, "off");
+      assert.equal(grokE2eT.message.labels.closed, "true");
+
+      assert.equal(missingBinExit, 1, "missing runtime binary must exit 1");
+      assert.equal(
+        rGhost.threads.some((t) => t.message.labels.seat === "rm-ghost"),
+        false,
+        "missing runtime binary must not leave a ghost Board thread",
+      );
+
+      assert.match(staleCheckoutOut, /no open thread owned by launch launchA111; skipping checkout/);
+      const relaunchT = rRelaunch.threads.find((t) => t.message.labels.seat === "rm-relaunch");
+      assert.equal(relaunchT.message.labels.state, "working");
+      assert.equal(relaunchT.message.labels.launch_id, "launchB222");
+      assert.equal(handoffSurvivedStaleExit, true, "stale launch exit must not archive active relaunch handoff");
+
+      assert.equal(subagentEndRes, 0);
+      const afterSubT = rAfterSubagent.threads.find((t) => t.message.labels.seat === "rm-relaunch");
+      assert.equal(afterSubT.message.labels.state, "working", "subagent SessionEnd must leave parent seat open");
+
+      assert.equal(threadFileGoneAfterEnd, true, "SessionEnd must remove local thread file");
+      const afterQuickNewOpen = rAfterQuickNew.threads.find(
+        (t) =>
+          t.message.labels.seat === "rm-relaunch" &&
+          t.message.labels.state === "working" &&
+          t.message.labels.closed !== "true",
+      );
+      assert.ok(afterQuickNewOpen, "quick /new within 30s must reopen seat with an active working thread");
+      assert.equal(afterQuickNewOpen.message.labels.launch_id, "launchB222");
+      assert.ok(existsSync(quickThreadFile), "quick /new SessionStart must recreate threadFile");
+
+      const swappedT = rAfterClaudeSwap.threads.find((t) => t.message.labels.seat === "rm-claude-swap");
+      assert.ok(swappedT, "board.py Claude checkin must resume rm-claude-swap");
+      assert.equal(swappedT.message.labels.runtime, undefined, "real board.py Claude checkin must clear stale runtime=gemini");
+
+      assert.ok(reminderTimingMs < 2500, `board-reminder.mjs returned quickly (${reminderTimingMs}ms)`);
+    });
+
+    // 18c. Launch ownership continuity across status creation/rollover, conditional hook re-checkin,
+    // --keep-handoff across /new, equals-form flags, and fail-closed invalid --expect-launch.
+    // (a) Quick /new preserved the seeded local handoff (via --keep-handoff in runtime-session-end.mjs).
+    const handoffSurvivedQuickNew = existsSync(handoffPath);
+
+    // (b) Stale pane A firing a late SessionStart (after 30s) must NOT overwrite live launch B.
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchA111",
+        AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+        GROK_HOOK_EVENT: "SessionStart",
+      },
+    });
+    const rAfterStaleStart = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (c) Invalid --expect-launch fails closed (does NOT fall through to unconditional checkout).
+    const invalidExpectOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat=rm-relaunch",
+      "--expect-launch=bad id!",
+      "--project=rt-mock-repo",
+    ]);
+    const rAfterInvalidExpect = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (d) status-created card (simulating missed pre-checkin) -> midnight rollover -> --expect-launch checkout.
+    await runBoard(
+      rtHome,
+      ["status", "working", "first status after offline checkin", "--project", "rt-mock-repo"],
+      {
+        AGENT_KIT_SEAT: "rm-status-own",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchS999",
+      },
+    );
+    const statusTfPath = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-status-own.json");
+    const statusTfInitial = JSON.parse(readFileSync(statusTfPath, "utf8"));
+    // Backdate the status-created root to yesterday so the next status triggers midnight rollover!
+    const statusRootBeforeRoll = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-status-own" && !m.re && m.labels?.closed !== "true",
+    );
+    statusRootBeforeRoll.createdAt = new Date(Date.now() - 36 * 3_600_000).toISOString();
+    await runBoard(
+      rtHome,
+      ["status", "working", "rolled over after midnight", "--project", "rt-mock-repo"],
+      {
+        AGENT_KIT_SEAT: "rm-status-own",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchS999",
+      },
+    );
+    const statusTfRolled = JSON.parse(readFileSync(statusTfPath, "utf8"));
+    const rRolled = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+    const statusCheckoutOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat=rm-status-own",
+      "--expect-launch=launchS999",
+      "--project=rt-mock-repo",
+    ]);
+    const rStatusClosed = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (e) board.py --runtime=claude and --seat=rm-eq-seat override env cleanly (equals-form parsing).
+    const { stdout: eqRuntimeDry } = await execFileAsync(
+      "python3",
+      [join(REPO_DIR, "scripts", "board.py"), "checkin", "--runtime=claude", "--seat=rm-eq-seat", "--dry-run"],
+      {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          AGENT_KIT_SEAT: "rm-env-seat",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+        },
+      },
+    );
+
+    // (f) Stale pane A env-scoped status/checkout cannot hijack a replacement Claude card
+    // or roll over / edit another launch's (even yesterday's) card.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-stale-guard",
+      "--role",
+      "dev",
+      "--runtime",
+      "claude",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const staleEnv = {
+      ...process.env,
+      HOME: rtHome,
+      BOARD_URL: boardUrl,
+      BOARD_TOKEN: "test-token",
+      AGENT_KIT_SEAT: "rm-stale-guard",
+      AGENT_KIT_ROLE: "dev",
+      AGENT_KIT_RUNTIME: "grok",
+      AGENT_KIT_LAUNCH_ID: "oldA1111",
+    };
+    const { stdout: staleStatusOnClaude } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "status", "working", "stale A must not hijack claude", "--seat", "rm-stale-guard", "--project", "rt-mock-repo"],
+      { cwd: rtRepo, env: staleEnv },
+    );
+    const { stdout: staleCheckoutOnClaude } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "checkout", "stale A exit", "--if-open", "--seat", "rm-stale-guard", "--project", "rt-mock-repo"],
+      { cwd: rtRepo, env: staleEnv },
+    );
+    const rAfterStaleClaude = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "30", "--json"]));
+
+    // Stale A against B's yesterday card must NOT roll it over or edit it.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-yest-b",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "newB2222",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const yestBRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && !m.re && m.labels.seat === "rm-yest-b" && m.labels.closed !== "true",
+    );
+    assert.ok(yestBRoot);
+    yestBRoot.createdAt = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+    const { stdout: staleStatusOnYestB } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "status", "working", "stale A must not rollover B", "--seat", "rm-yest-b", "--project", "rt-mock-repo"],
+      {
+        cwd: rtRepo,
+        env: {
+          ...staleEnv,
+          AGENT_KIT_SEAT: "rm-yest-b",
+          AGENT_KIT_LAUNCH_ID: "oldA1111",
+        },
+      },
+    );
+    const rAfterStaleYestB = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "30", "--json"]));
+
+    // (g) Launch A checkout must NOT delete a newer Claude local thread file or handoff.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-local-race",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA777",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const raceTf = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-local-race.json");
+    const raceHandoffDir = join(rtHome, "dev", "handoffs", "rt-mock-repo");
+    mkdirSync(raceHandoffDir, { recursive: true });
+    const raceHandoff = join(raceHandoffDir, "rm-local-race.md");
+    writeFileSync(raceHandoff, "# Newer Claude handoff\n");
+    writeFileSync(
+      raceTf,
+      JSON.stringify({
+        channel: rtChan,
+        thread: "newer-claude-thread-id",
+        at: "12:00",
+        role: "dev",
+        machine: "test-host",
+        state: "working",
+      }),
+    );
+    await runBoard(rtHome, [
+      "checkout",
+      "launch A closing",
+      "--if-open",
+      "--seat",
+      "rm-local-race",
+      "--expect-launch",
+      "launchA777",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const claudeTfSurvived = existsSync(raceTf) && JSON.parse(readFileSync(raceTf, "utf8")).thread === "newer-claude-thread-id";
+    const claudeHandoffSurvived = existsSync(raceHandoff);
+
+    check("launch ownership survives status creation/rollover, conditional SessionStart protects active owner, /new keeps handoff, and --flag=val + invalid --expect-launch behave strictly", () => {
+      assert.equal(handoffSurvivedQuickNew, true, "intermediate Grok SessionEnd (/new) must preserve local handoff");
+
+      const liveAfterStale = rAfterStaleStart.threads.find(
+        (t) => t.message.labels.seat === "rm-relaunch" && t.message.labels.closed !== "true",
+      );
+      assert.ok(liveAfterStale);
+      assert.equal(liveAfterStale.message.labels.launch_id, "launchB222", "stale pane A late SessionStart must not steal ownership from B");
+
+      assert.match(invalidExpectOut, /invalid --expect-launch value; skipping checkout/);
+      const liveAfterInvalid = rAfterInvalidExpect.threads.find(
+        (t) => t.message.labels.seat === "rm-relaunch" && t.message.labels.closed !== "true",
+      );
+      assert.ok(liveAfterInvalid, "invalid --expect-launch must fail closed and leave thread open");
+      assert.equal(liveAfterInvalid.message.labels.state, "working");
+
+      assert.equal(statusTfInitial.launchId, "launchS999", "status-created card must cache launchId");
+      assert.equal(statusTfRolled.launchId, "launchS999", "midnight-rolled-over card must preserve launchId");
+      const rolledOpen = rRolled.threads.find(
+        (t) => t.message.labels.seat === "rm-status-own" && t.message.labels.closed !== "true",
+      );
+      assert.ok(rolledOpen, "midnight rollover must create a fresh open thread");
+      assert.equal(rolledOpen.message.labels.launch_id, "launchS999", "rolled-over root must carry launch_id");
+      assert.match(statusCheckoutOut, /checked out/);
+      const statusStillOpen = rStatusClosed.threads.some(
+        (t) => t.message.labels.seat === "rm-status-own" && t.message.labels.closed !== "true",
+      );
+      assert.equal(statusStillOpen, false, "expect-launch checkout must close status-rolled-over thread");
+
+      assert.doesNotMatch(eqRuntimeDry, /runtime=grok/, "--runtime=claude must override AGENT_KIT_RUNTIME=grok");
+      assert.match(eqRuntimeDry, /seat=rm-eq-seat/);
+
+      assert.match(staleStatusOnClaude, /status skipped.*owned by another session/);
+      assert.match(staleCheckoutOnClaude, /no open thread owned by launch oldA1111/);
+      const claudeCard = rAfterStaleClaude.threads.find(
+        (t) => t.message.labels.seat === "rm-stale-guard" && t.message.labels.closed !== "true",
+      );
+      assert.ok(claudeCard, "stale pane A must not close replacement Claude card");
+      assert.equal(claudeCard.message.labels.runtime, undefined, "stale pane A must not stamp runtime=grok onto Claude card");
+      assert.equal(claudeCard.message.labels.launch_id, undefined, "stale pane A must not stamp launch_id onto Claude card");
+
+      assert.match(staleStatusOnYestB, /status skipped.*owned by another session/);
+      const yestBOpen = rAfterStaleYestB.threads.filter(
+        (t) => t.message.labels.seat === "rm-yest-b" && t.message.labels.closed !== "true",
+      );
+      assert.equal(yestBOpen.length, 1, "stale pane A must not roll over B's yesterday card");
+      assert.equal(yestBOpen[0].message.id, yestBRoot.id);
+      assert.equal(yestBOpen[0].message.labels.launch_id, "newB2222");
+
+      assert.equal(claudeTfSurvived, true, "launch A checkout must not delete newer Claude thread file");
+      assert.equal(claudeHandoffSurvived, true, "launch A checkout must not archive newer Claude handoff");
+    });
+  }
+
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
   const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
   if (hasNodeSqlite) {
@@ -1997,14 +2695,14 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       const sqlReg1 = JSON.parse(
         await runBoard(
           sqlHomeA,
-          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
           { ...isoEnv, BOARD_URL: localUrl },
         ),
       );
       const sqlReg2 = JSON.parse(
         await runBoard(
           sqlHomeA,
-          ["register-machine", "--machine", "minipro", "--tier", "always-on", "--root", devRoot, "--json"],
+          ["register-machine", "--machine", "workstation-a", "--tier", "always-on", "--root", devRoot, "--json"],
           { ...isoEnv, BOARD_URL: localUrl },
         ),
       );
@@ -2024,7 +2722,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(sqlReg2.action, "updated");
         assert.equal(sqlReg2.id, sqlReg1.id);
         assert.equal(sqlMachines.machines.length, 1);
-        assert.equal(sqlMachines.machines[0].machine, "minipro");
+        assert.equal(sqlMachines.machines[0].machine, "workstation-a");
       });
 
       // 20. Handoff attId + sha256 tracking across clock skew, local edit safety, --stdout, --force.
@@ -2220,6 +2918,172 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(bySeatAfterCos["sw-cos"].message.labels.closed, "true");
         assert.equal(bySeatAfterCos["sw-fresh"].message.labels.state, "working");
         assert.equal(bySeatAfterCos["sw-reopen"].message.labels.state, "blocked");
+      });
+
+      // 23. Multi-runtime seat labels (`runtime=gemini|grok`), env-var identity, and `checkout --if-open` idempotency.
+      const rtChan = "runtime-lab/status";
+      await runBoard(sqlHomeA, ["checkin", "--channel", rtChan, "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+        AGENT_KIT_SEAT: "rl-review2",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "agy",
+      });
+      await runBoard(sqlHomeA, ["status", "working", "auditing PR #9", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+        AGENT_KIT_SEAT: "rl-review2",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "gemini",
+      });
+      const rtRead1 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      // Switching the same seat to claude unsets `runtime` so no stale gemini badge persists.
+      await runBoard(sqlHomeA, ["checkin", "--channel", rtChan, "--seat", "rl-review2", "--role", "review", "--runtime", "claude", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const rtRead2 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      // First `checkout --if-open` closes the open thread; second `checkout --if-open` is a silent no-op (no ghost card).
+      const co1 = await runBoard(sqlHomeA, ["checkout", "session closed", "--if-open", "--channel", rtChan, "--seat", "rl-review2", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const co2 = await runBoard(sqlHomeA, ["checkout", "session closed", "--if-open", "--channel", rtChan, "--seat", "rl-review2", "--project", "runtime-lab"], {
+        BOARD_URL: localUrl,
+      });
+      const rtRead3 = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", rtChan, "--limit", "10", "--json"], { BOARD_URL: localUrl }),
+      );
+      check("multi-runtime env identity sets/preserves/unsets runtime label and checkout --if-open prevents duplicate off cards", () => {
+        assert.equal(normalizeRuntime("agy"), "gemini");
+        assert.equal(normalizeRuntime("antigravity"), "gemini");
+        assert.equal(normalizeRuntime("gemini"), "gemini");
+        assert.equal(normalizeRuntime("grok"), "grok");
+        assert.equal(normalizeRuntime("claude"), "claude");
+        assert.equal(normalizeRuntime("claude-code"), "claude");
+        assert.equal(normalizeRuntime(""), null);
+        assert.equal(normalizeRuntime("not a runtime!"), null);
+
+        assert.equal(rtRead1.threads.length, 1);
+        assert.equal(rtRead1.threads[0].message.labels.seat, "rl-review2");
+        assert.equal(rtRead1.threads[0].message.labels.runtime, "gemini");
+        assert.equal(rtRead1.threads[0].message.labels.state, "working");
+
+        assert.equal(rtRead2.threads.length, 1);
+        assert.equal(rtRead2.threads[0].message.labels.runtime, undefined);
+
+        assert.match(co1, /checked out/);
+        assert.match(co2, /no open thread; nothing to check out/);
+        assert.equal(rtRead3.threads.length, 1, "second checkout --if-open must not post a duplicate off thread");
+        assert.equal(rtRead3.threads[0].message.labels.state, "off");
+        assert.equal(rtRead3.threads[0].message.labels.closed, "true");
+      });
+
+      // 24. End-to-end interactive seat-launch.mjs against real SQLite Board (fake agy & fake grok):
+      // pre-launch checkin -> child receives AGENT_KIT_* env -> exit runs idempotent checkout --if-open.
+      const slBoardHome = join(scratch, "sl-board-home");
+      const slBoardRepo = join(scratch, "sl-board-repo");
+      mkdirSync(join(slBoardHome, ".claude", "scripts"), { recursive: true });
+      mkdirSync(slBoardRepo, { recursive: true });
+      await execFileAsync("git", ["init", "-q"], { cwd: slBoardRepo });
+      writeFileSync(join(slBoardHome, ".claude", "scripts", "board.mjs"), readFileSync(BOARD_MJS, "utf8"));
+      const fakeAgyEnvLog = join(scratch, "fake-agy-board.env");
+      const fakeAgyBin = join(scratch, "fake-agy-board.sh");
+      writeFileSync(
+        fakeAgyBin,
+        `#!/usr/bin/env bash
+printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT" "$AGENT_KIT_ROLE" "$AGENT_KIT_RUNTIME" "$AGENT_KIT_CHECKIN_AT" "$1" > "$FAKE_ENV_LOG"
+`,
+      );
+      chmodSync(fakeAgyBin, 0o755);
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "sl-review2", "--runtime", "agy", "--cwd", slBoardRepo],
+        {
+          env: {
+            ...process.env,
+            HOME: slBoardHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_AGY_BIN: fakeAgyBin,
+            FAKE_ENV_LOG: fakeAgyEnvLog,
+          },
+        },
+      );
+      const agyEnvOut = readFileSync(fakeAgyEnvLog, "utf8");
+      const agyRead = JSON.parse(
+        await runBoard(slBoardHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      // Also verify runtime-session-start.mjs dedupe + stale re-checkin + runtime-session-end.mjs on real SQLite Board.
+      const grokHookHome = join(scratch, "grok-hook-home");
+      mkdirSync(join(grokHookHome, ".claude", "scripts"), { recursive: true });
+      const { stdout: grokStartOut } = await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+        {
+          cwd: slBoardRepo,
+          env: {
+            ...process.env,
+            HOME: grokHookHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_SEAT: "sl-dev2",
+            AGENT_KIT_ROLE: "dev",
+            AGENT_KIT_RUNTIME: "grok",
+            AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+            GROK_HOOK_EVENT: "SessionStart",
+          },
+        },
+      );
+      const grokOpenRead = JSON.parse(
+        await runBoard(grokHookHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      await execFileAsync(
+        process.execPath,
+        [join(REPO_DIR, "hooks", "runtime-session-end.mjs")],
+        {
+          cwd: slBoardRepo,
+          env: {
+            ...process.env,
+            HOME: grokHookHome,
+            BOARD_URL: localUrl,
+            AGENT_KIT_BOARD_MJS: BOARD_MJS,
+            AGENT_KIT_SEAT: "sl-dev2",
+            AGENT_KIT_ROLE: "dev",
+            AGENT_KIT_RUNTIME: "grok",
+            GROK_HOOK_EVENT: "SessionEnd",
+          },
+        },
+      );
+      const grokClosedRead = JSON.parse(
+        await runBoard(grokHookHome, ["read", "--channel", "sl-board-repo/status", "--limit", "10", "--json"], {
+          BOARD_URL: localUrl,
+        }),
+      );
+      check("seat-launch --runtime agy and Grok lifecycle hooks run full checkin/checkout lifecycle on real SQLite Board", () => {
+        assert.match(agyEnvOut, /SEAT=sl-review2/);
+        assert.match(agyEnvOut, /ROLE=review/);
+        assert.match(agyEnvOut, /RUNTIME=gemini/);
+        assert.match(agyEnvOut, /CHECKIN_AT=\d+/);
+        assert.match(agyEnvOut, /ARG1=-i/);
+        const agyThread = agyRead.threads.find((t) => t.message.labels.seat === "sl-review2");
+        assert.ok(agyThread, "expected seat-launch --runtime agy to check in sl-review2");
+        assert.equal(agyThread.message.labels.runtime, "gemini");
+        assert.equal(agyThread.message.labels.state, "off", "exit trap must check out sl-review2");
+        assert.equal(agyThread.message.labels.closed, "true");
+
+        assert.equal(grokStartOut.trim(), "", "Grok SessionStart hook is passive and must emit no stdout");
+        const grokOpen = grokOpenRead.threads.find((t) => t.message.labels.seat === "sl-dev2");
+        assert.ok(grokOpen, "stale AGENT_KIT_CHECKIN_AT must trigger SessionStart re-checkin");
+        assert.equal(grokOpen.message.labels.runtime, "grok");
+        assert.equal(grokOpen.message.labels.state, "working");
+        const grokClosed = grokClosedRead.threads.find((t) => t.message.labels.seat === "sl-dev2");
+        assert.equal(grokClosed.message.labels.state, "off");
+        assert.equal(grokClosed.message.labels.closed, "true");
       });
     } finally {
       await new Promise((r) => localHttp.close(r));

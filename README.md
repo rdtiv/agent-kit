@@ -289,8 +289,22 @@ itself and one dev.
 `seat <role>` (such as `seat dev`, `seat dev2`, `seat review`) or
 `claude --agent <role> -n <seat>`, hands it
 a brief, and reports to the
-project's Board channel. Before a `/clear`, a seat runs `/handoff`; the fresh session
-runs `/ready`.
+project's Board channel. To run a role interactively on Antigravity (`agy`) or Grok Build
+(`grok`) with the exact same role-based seat naming, pass `--runtime agy` (`--agy`) or
+`--runtime grok` (`--grok`):
+
+```text
+seat review ap-review2 --runtime agy     # interactive `agy -i "<prime>"`, Board runtime=gemini
+seat dev ap-dev2 --runtime grok          # interactive `grok --rules "<rules>"`, Board runtime=grok
+```
+
+`seat` exports `AGENT_KIT_SEAT`, `AGENT_KIT_ROLE`, and `AGENT_KIT_RUNTIME` for that Herdr
+pane, checks the seat in on Board with `runtime=gemini|grok`, launches the interactive TUI
+(never headless `-p`), and runs idempotent `board.mjs checkout --if-open` when the session
+exits. Global hooks in `~/.gemini/config/hooks.json` and `~/.grok/hooks/agent-kit.json` plus
+global rules in `~/.gemini/config/rules/agent-kit-board.md` and
+`~/.grok/rules/agent-kit-board.md` preserve seat identity across `/new` and `/clear` resets.
+Before a `/clear` in Claude, a seat runs `/handoff`; the fresh session runs `/ready`.
 
 **3. Solo work** is a plain session in the dev role, in its own worktree:
 `claude -w <name> --agent dev -n <project>-dev`. The name is what `/handoff` and `/ready` key on.
@@ -358,9 +372,16 @@ Small conversational work needs none of this: plain prompting is fine.
 | `~/.claude/lib/board/` | Pinned `@vercel/board` runtime installed by `./install.sh` (cached by lockfile hash) |
 | `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f` (not `-n`/`--dry-run`), `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Strips quoted text and heredoc bodies, tracks `cd <safe-path> &&`, and anchors on git subcommands |
 | `~/.claude/hooks/after-compaction.mjs` | After a compaction, points the seat at its handoff and its role's charter |
-| `~/.claude/hooks/board-reminder.mjs` | `Stop` hook: reminds an active seat at most once an hour when it did real work without posting to Board (silent when Board is unconfigured) |
+| `~/.claude/hooks/board-reminder.mjs` | `Stop` hook: reminds an active seat at most once an hour when it did real work without posting to Board (silent when Board is unconfigured or inside Grok Build) |
+| `~/.claude/hooks/runtime-session-start.mjs` | `SessionStart` hook for Antigravity (`agy`) and Grok Build (`grok`): re-checks in named seats after `/new`/`/clear` and injects seat/charter context in Antigravity |
+| `~/.claude/hooks/runtime-session-end.mjs` | `SessionEnd` hook for Grok Build (`grok`): idempotently closes the seat's open Board thread (`checkout --if-open`) |
 | `~/.claude/workflows/` | Dynamic workflows the harness discovers by name, currently `code-review-pinned.js`. **Shared ground:** only files carrying the `agent-kit-owned` marker on line 1 (or the older `claude-infra-owned`) are ever overwritten |
-| `~/.claude/settings.json` | Hook wiring, merged into whatever is already there |
+| `~/.claude/settings.json` | Claude Code hook wiring, merged into whatever is already there |
+| `~/.gemini/config/hooks.json` | Antigravity CLI hook wiring (`"agent-kit"` entry merged non-destructively, preserving operator hooks) |
+| `~/.gemini/config/rules/agent-kit-board.md` | Installer-owned global Board & seat rules auto-loaded by Antigravity CLI (never touches `GEMINI.md`) |
+| `~/.grok/hooks/agent-kit.json` | Installer-owned `SessionStart` / `SessionEnd` hooks for Grok Build CLI (leaves other `~/.grok/hooks/*.json` files untouched) |
+| `~/.grok/rules/agent-kit-board.md` | Installer-owned global Board & seat rules auto-loaded by Grok Build CLI (never touches `AGENTS.md` or `config.toml`) |
+| `~/.local/bin/{cos,seat}` | One-word interactive seat launchers (`# agent-kit-owned` shims) supporting `--runtime claude|agy|grok` |
 
 ---
 
@@ -406,7 +427,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-241 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+253 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

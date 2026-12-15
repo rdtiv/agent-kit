@@ -101,6 +101,7 @@ while IFS= read -r rel; do
 done < "$DIR/settings/retired.md"
 
 node "$DIR/settings/merge-hook.mjs"
+node "$DIR/settings/merge-runtime-hooks.mjs"
 
 # Doctrine lives in an installer-OWNED rules file, overwritten wholesale every
 # run. ~/.claude/rules/*.md is auto-loaded at user scope, so this needs no entry
@@ -114,6 +115,45 @@ cp -f "$DIR/settings/coordination-rule.md" "$HOME/.claude/rules/agent-kit-coordi
 echo "rule written to ~/.claude/rules/agent-kit-coordination.md"
 cp -f "$DIR/settings/preferences.md" "$HOME/.claude/rules/agent-kit-preferences.md"
 echo "preferences written to ~/.claude/rules/agent-kit-preferences.md"
+
+# Non-Claude interactive CLIs (Antigravity `agy` and Grok Build `grok`) auto-load
+# global rules from ~/.gemini/config/rules/*.md and ~/.grok/rules/*.md. Write
+# installer-owned drop-in files without touching the operator's GEMINI.md or AGENTS.md.
+install_rule_file() {
+  local src="$1"
+  local dest="$2"
+  local label="$3"
+  local parent cur rel part
+  parent="$(dirname "$dest")"
+  # Refuse to follow symlinked parent directories under $HOME.
+  case "$parent" in
+    "$HOME"/*)
+      rel="${parent#"$HOME"/}"
+      cur="$HOME"
+      IFS='/' read -r -a parts <<< "$rel"
+      for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur="$cur/$part"
+        if [ -L "$cur" ] || { [ -e "$cur" ] && [ ! -d "$cur" ]; }; then
+          echo "  ! $label parent ($cur) is a symlink or non-directory — left untouched."
+          return 0
+        fi
+      done
+      ;;
+  esac
+  mkdir -p "$parent"
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    echo "  ! $label is a symlink or non-regular file — left untouched."
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "$parent/.agent-kit-rule.XXXXXX")"
+  cp "$src" "$tmp"
+  mv -f "$tmp" "$dest"
+  echo "rule written to $label"
+}
+install_rule_file "$DIR/settings/runtime-board-rule.md" "$HOME/.gemini/config/rules/agent-kit-board.md" "~/.gemini/config/rules/agent-kit-board.md"
+install_rule_file "$DIR/settings/runtime-board-rule.md" "$HOME/.grok/rules/agent-kit-board.md" "~/.grok/rules/agent-kit-board.md"
 
 # Legacy installs: warn, never migrate. The old section has no reliable end
 # boundary — on a real machine it is followed by the operator's own preferences
@@ -134,6 +174,8 @@ fi
 for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/hooks/after-compaction.mjs" \
          "$HOME/.claude/hooks/board-reminder.mjs" \
+         "$HOME/.claude/hooks/runtime-session-start.mjs" \
+         "$HOME/.claude/hooks/runtime-session-end.mjs" \
          "$HOME/.claude/scripts/board.mjs" \
          "$HOME/.claude/scripts/board.py" \
          "$HOME/.claude/scripts/machine-registry.mjs" \

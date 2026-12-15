@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from seat import project_name, role_of, seat_name, session_record  # noqa: E402
+from seat import normalize_runtime, project_name, role_of, seat_name, session_record  # noqa: E402
 
 COMMANDS = {
     "checkin",
@@ -48,6 +48,9 @@ VALUE_FLAGS = {
     "--seat",
     "--project",
     "--role",
+    "--runtime",
+    "--launch-id",
+    "--expect-launch",
     "--attach",
     "--id",
     "--limit",
@@ -68,14 +71,24 @@ VALUE_FLAGS = {
 
 
 def has_flag(argv: list[str], flag: str) -> bool:
-    return flag in argv
+    prefix = f"{flag}="
+    return any(a == flag or a.startswith(prefix) for a in argv)
 
 
 def flag_value(argv: list[str], flag: str) -> str | None:
-    for i, a in enumerate(argv):
+    prefix = f"{flag}="
+    val: str | None = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
         if a == flag and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
+            val = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith(prefix):
+            val = a[len(prefix) :]
+        i += 1
+    return val
 
 
 def parse_wait_seconds(raw: str | None) -> float | None:
@@ -135,17 +148,29 @@ def main() -> None:
     # Cross-platform commands (macOS, Linux, Windows) must never invoke Unix `ps`
     # (via `seat.session_record`) or `git` before delegating to Node.
     if sub not in {"register-machine", "machines", "sweep"}:
-        rec = session_record() or {}
+        env_seat = os.environ.get("AGENT_KIT_SEAT", "").strip()
+        env_role = os.environ.get("AGENT_KIT_ROLE", "").strip()
+        flag_runtime = normalize_runtime(flag_value(argv, "--runtime"))
+        env_runtime = normalize_runtime(os.environ.get("AGENT_KIT_RUNTIME"))
+        effective_runtime = flag_runtime or env_runtime
+        non_claude_env = bool(env_seat) and effective_runtime not in (None, "claude")
+
+        rec = {} if non_claude_env else (session_record() or {})
         cwd = rec.get("cwd") or os.getcwd()
         project = project_name(cwd)
 
         if not has_flag(argv, "--project"):
             extra.extend(["--project", project])
         if not has_flag(argv, "--role"):
-            role = role_of(rec) or "session"
+            role = (env_role if non_claude_env else (role_of(rec) or env_role)) or "session"
             extra.extend(["--role", role])
+        if not has_flag(argv, "--runtime"):
+            if env_runtime:
+                extra.extend(["--runtime", env_runtime])
+            elif rec:
+                extra.extend(["--runtime", "claude"])
         if sub not in NON_SEAT_COMMANDS and not has_flag(argv, "--seat"):
-            seat = seat_name(rec, project) if rec else None
+            seat = env_seat if non_claude_env else ((seat_name(rec, project) if rec else None) or env_seat or None)
             if seat:
                 extra.extend(["--seat", seat])
 
