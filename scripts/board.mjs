@@ -377,8 +377,12 @@ export function parseSweepArgs(rawArgv) {
         opts.flagError ||= `unknown or unsupported flag for sweep: ${flag}`;
         continue;
       }
-      if (!val || val.startsWith("-")) {
+      if (!val || !val.trim() || val.startsWith("-")) {
         opts.flagError ||= `${flag} requires ${spec.desc}`;
+        continue;
+      }
+      if (spec.key === "channel" && !normalizeChannel(val)) {
+        opts.flagError ||= `--channel must be a valid channel name (e.g. my-app/status)`;
         continue;
       }
       opts[spec.key] = val;
@@ -387,8 +391,13 @@ export function parseSweepArgs(rawArgv) {
     if (Object.prototype.hasOwnProperty.call(VALUE_FLAGS, tok)) {
       const spec = VALUE_FLAGS[tok];
       const next = i + 1 < rawArgv.length ? rawArgv[i + 1] : null;
-      if (!next || next.startsWith("-")) {
+      if (!next || !next.trim() || next.startsWith("-")) {
         opts.flagError ||= `${tok} requires ${spec.desc}`;
+        continue;
+      }
+      if (spec.key === "channel" && !normalizeChannel(next)) {
+        opts.flagError ||= `--channel must be a valid channel name (e.g. my-app/status)`;
+        i++;
         continue;
       }
       opts[spec.key] = next;
@@ -405,11 +414,22 @@ export function parseSweepArgs(rawArgv) {
 }
 
 const LIFECYCLE_LABEL_KEYS = new Set(["state", "closed"]);
+const SWEEP_EVENT_WINDOW_LIMIT = 100;
 
-export function extractLatestLifecycleLabelMs(events) {
+export function hasUneditedRootChanges(root) {
+  // On @vercel/board, version === revision means no label or reaction changed the root
+  // since its last post or text edit, so root createdAt/editedAt is proven complete.
+  if (typeof root?.version === "number" && typeof root?.revision === "number") {
+    return root.version !== root.revision;
+  }
+  return true;
+}
+
+export function extractLatestLifecycleLabelMs(events, targetId = null) {
   let best = 0;
   for (const ev of Array.isArray(events) ? events : []) {
     if (ev?.type !== "labels.changed") continue;
+    if (targetId && ev?.payload?.id !== targetId && ev?.message?.id !== targetId) continue;
     const setKeys = ev?.payload?.set && typeof ev.payload.set === "object" ? Object.keys(ev.payload.set) : [];
     const unsetKeys = Array.isArray(ev?.payload?.unset) ? ev.payload.unset : [];
     const touched = [...setKeys, ...unsetKeys].some((k) => LIFECYCLE_LABEL_KEYS.has(k));
@@ -420,14 +440,55 @@ export function extractLatestLifecycleLabelMs(events) {
   return best;
 }
 
-async function resolveLatestLifecycleLabelMs(b, threadId) {
-  if (typeof b?.poll !== "function") return 0;
+export function verifyLifecycleFreshness(entry, root, eventWindow, nowMs) {
+  if (!hasUneditedRootChanges(root)) {
+    return { status: "verified", activityMs: entry.activityMs };
+  }
+  if (!eventWindow?.ok) {
+    return { status: "unverified", reason: eventWindow?.reason || "events_unavailable" };
+  }
+  const labelMs = extractLatestLifecycleLabelMs(eventWindow.events, entry.id);
+  const effectiveMs = Math.max(entry.activityMs, labelMs);
+  if (nowMs - effectiveMs <= entry.thresholdMs) {
+    return { status: "active", activityMs: effectiveMs };
+  }
+  // Safe to sweep only when the channel event window covers the full freshness window:
+  // either fewer than SWEEP_EVENT_WINDOW_LIMIT events exist (complete history), or the
+  // oldest event in the window is already older than nowMs - thresholdMs.
+  const cutoffMs = nowMs - entry.thresholdMs;
+  if (eventWindow.complete || (eventWindow.oldestMs > 0 && eventWindow.oldestMs <= cutoffMs)) {
+    return { status: "verified", activityMs: effectiveMs };
+  }
+  return { status: "unverified", reason: "events_window_truncated" };
+}
+
+async function fetchChannelEventWindow(b, channel) {
+  if (typeof b?.poll !== "function") {
+    return { ok: false, reason: "events_unavailable", error: "poll unavailable" };
+  }
   try {
-    const page = await b.poll({ re: threadId, last: 50 });
-    return extractLatestLifecycleLabelMs(page?.events);
-  } catch {
-    // Hosted Vercel Board may answer 501 not_supported for `last`; fall back cleanly.
-    return 0;
+    const page = await b.poll({ channel, last: SWEEP_EVENT_WINDOW_LIMIT });
+    if (!page || !Array.isArray(page.events)) {
+      return { ok: false, reason: "events_unavailable", error: "malformed events response" };
+    }
+    const events = page.events;
+    let oldestMs = 0;
+    for (const ev of events) {
+      const ms = parseIsoMs(ev?.createdAt);
+      if (ms > 0 && (oldestMs === 0 || ms < oldestMs)) oldestMs = ms;
+    }
+    return {
+      ok: true,
+      events,
+      oldestMs,
+      complete: events.length < SWEEP_EVENT_WINDOW_LIMIT,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "events_unavailable",
+      error: errMsg(err),
+    };
   }
 }
 
@@ -2252,38 +2313,49 @@ async function cmdSweep(ctx) {
       includeCos: Boolean(opts.includeCos),
       nowMs,
     });
+    const rootById = new Map(ownedThreads.map((t) => [t.message.id, t.message]));
     const kept = [...initial.kept];
     const skippedUnknownAge = [...initial.skippedUnknownAge];
+    const skippedUnverified = [];
 
-    // Re-check candidate and protected-CoS threads against recent lifecycle label events
-    // (state/closed changes do not bump message.editedAt).
-    const refineWithLabelEvents = async (entries) => {
+    // Fetch a single channel-wide recent event window only when at least one candidate
+    // or protected-CoS thread has unedited root changes (version !== revision, or missing metadata).
+    const needsEvents = [...initial.candidates, ...initial.protectedCos].some((e) =>
+      hasUneditedRootChanges(rootById.get(e.id)),
+    );
+    const eventWindow = needsEvents ? await fetchChannelEventWindow(b, channel) : null;
+
+    const refineWithLabelEvents = (entries) => {
       const remaining = [];
       for (const entry of entries) {
-        const labelMs = await resolveLatestLifecycleLabelMs(b, entry.id);
-        if (labelMs > entry.activityMs) {
-          const ageMs = nowMs - labelMs;
-          const updated = {
-            ...entry,
-            activityMs: labelMs,
-            activityAt: new Date(labelMs).toISOString(),
-            ageMs,
-            age: formatAgeCompact(ageMs),
-          };
-          if (ageMs <= entry.thresholdMs) {
-            kept.push(updated);
-            continue;
-          }
-          remaining.push(updated);
-        } else {
-          remaining.push(entry);
+        const root = rootById.get(entry.id);
+        const verdict = verifyLifecycleFreshness(entry, root, eventWindow, nowMs);
+        if (verdict.status === "unverified") {
+          skippedUnverified.push({ ...entry, unverifiedReason: verdict.reason });
+          continue;
         }
+        const ageMs = nowMs - verdict.activityMs;
+        const updated =
+          verdict.activityMs > entry.activityMs
+            ? {
+                ...entry,
+                activityMs: verdict.activityMs,
+                activityAt: new Date(verdict.activityMs).toISOString(),
+                ageMs,
+                age: formatAgeCompact(ageMs),
+              }
+            : entry;
+        if (verdict.status === "active") {
+          kept.push(updated);
+          continue;
+        }
+        remaining.push(updated);
       }
       return remaining;
     };
 
-    const candidates = await refineWithLabelEvents(initial.candidates);
-    const protectedCos = await refineWithLabelEvents(initial.protectedCos);
+    const candidates = refineWithLabelEvents(initial.candidates);
+    const protectedCos = refineWithLabelEvents(initial.protectedCos);
 
     if (!opts.apply) {
       if (opts.json) {
@@ -2301,6 +2373,7 @@ async function cmdSweep(ctx) {
               protectedCos,
               keptCount: kept.length,
               skippedForeign,
+              skippedUnverified,
               skippedUnknownAge,
             },
             null,
@@ -2314,6 +2387,9 @@ async function cmdSweep(ctx) {
         const extra = [];
         if (protectedCos.length) {
           extra.push(`${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`);
+        }
+        if (skippedUnverified.length) {
+          extra.push(`${skippedUnverified.length} unverified skipped`);
         }
         if (skippedForeign.length) {
           extra.push(`${skippedForeign.length} foreign/unowned skipped`);
@@ -2338,6 +2414,11 @@ async function cmdSweep(ctx) {
           `  protected CoS (pass --include-cos to include): ${protectedCos.map((c) => `${c.seat} (${c.state}, idle ${c.age})`).join(", ")}`,
         );
       }
+      if (skippedUnverified.length) {
+        console.log(
+          `  skipped unverified (${skippedUnverified.length}): ${skippedUnverified.map((c) => `${c.seat} (${c.unverifiedReason})`).join(", ")}`,
+        );
+      }
       if (skippedForeign.length) {
         console.log(
           `  skipped foreign/unowned (${skippedForeign.length}): ${skippedForeign.map((c) => c.seat).join(", ")}`,
@@ -2357,6 +2438,7 @@ async function cmdSweep(ctx) {
     const closed = [];
     const skippedDrifted = [];
     const failed = [];
+    let currentEventWindow = eventWindow;
 
     for (const c of candidates) {
       try {
@@ -2380,13 +2462,35 @@ async function cmdSweep(ctx) {
           continue;
         }
         const freshThresholdMs = freshState === "done" ? doneOlderThanMs : olderThanMs;
-        const freshLabelMs = await resolveLatestLifecycleLabelMs(b, c.id);
-        const freshActivityMs = Math.max(resolveThreadActivityMs(freshThread), freshLabelMs);
-        const freshAgeMs = Date.now() - freshActivityMs;
-        if (freshActivityMs <= 0 || freshAgeMs <= freshThresholdMs) {
+        const baseActivityMs = resolveThreadActivityMs(freshThread);
+        const freshNowMs = Date.now();
+        if (baseActivityMs <= 0 || freshNowMs - baseActivityMs <= freshThresholdMs) {
           skippedDrifted.push({ ...c, driftReason: "became_active" });
           continue;
         }
+        const scannedRoot = rootById.get(c.id);
+        if (
+          hasUneditedRootChanges(freshRoot) &&
+          (!currentEventWindow || freshRoot.version !== scannedRoot?.version)
+        ) {
+          currentEventWindow = await fetchChannelEventWindow(b, channel);
+        }
+        const freshVerdict = verifyLifecycleFreshness(
+          { ...c, activityMs: baseActivityMs, thresholdMs: freshThresholdMs },
+          freshRoot,
+          currentEventWindow,
+          freshNowMs,
+        );
+        if (freshVerdict.status === "unverified") {
+          skippedDrifted.push({ ...c, driftReason: freshVerdict.reason });
+          continue;
+        }
+        if (freshVerdict.status === "active") {
+          skippedDrifted.push({ ...c, driftReason: "became_active" });
+          continue;
+        }
+        const freshActivityMs = freshVerdict.activityMs;
+        const freshAgeMs = freshNowMs - freshActivityMs;
 
         const freshLabels = freshRoot.labels || {};
         const precondition = {
@@ -2442,6 +2546,7 @@ async function cmdSweep(ctx) {
             scannedOpen: matched.length,
             closed,
             skippedDrifted,
+            skippedUnverified,
             failed,
             protectedCos,
             keptCount: kept.length,
@@ -2463,6 +2568,9 @@ async function cmdSweep(ctx) {
       if (skippedDrifted.length) {
         extra.push(`${skippedDrifted.length} skipped after drift`);
       }
+      if (skippedUnverified.length) {
+        extra.push(`${skippedUnverified.length} unverified skipped`);
+      }
       if (skippedForeign.length) {
         extra.push(`${skippedForeign.length} foreign/unowned skipped`);
       }
@@ -2475,7 +2583,7 @@ async function cmdSweep(ctx) {
     }
 
     console.log(
-      `board: sweep ${channel} — closed ${closed.length} thread(s)${skippedDrifted.length ? `, ${skippedDrifted.length} skipped after drift` : ""}${failed.length ? `, ${failed.length} failed` : ""} (${kept.length} active remaining):`,
+      `board: sweep ${channel} — closed ${closed.length} thread(s)${skippedDrifted.length ? `, ${skippedDrifted.length} skipped after drift` : ""}${skippedUnverified.length ? `, ${skippedUnverified.length} unverified skipped` : ""}${failed.length ? `, ${failed.length} failed` : ""} (${kept.length} active remaining):`,
     );
     for (const c of closed) {
       const warn = c.replyWarning ? ` (audit reply failed: ${c.replyWarning})` : "";
@@ -2483,6 +2591,9 @@ async function cmdSweep(ctx) {
     }
     for (const s of skippedDrifted) {
       console.log(`  [skipped] ${s.seat} · ${s.id} (${s.driftReason})`);
+    }
+    for (const u of skippedUnverified) {
+      console.log(`  [unverified] ${u.seat} · ${u.id} (${u.unverifiedReason})`);
     }
     for (const f of failed) {
       console.log(`  [failed] ${f.seat} · ${f.id}: ${f.error}`);

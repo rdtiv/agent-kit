@@ -46,7 +46,9 @@ const {
   formatAgeCompact,
   isOwnedSeatThread,
   parseSweepArgs,
+  hasUneditedRootChanges,
   extractLatestLifecycleLabelMs,
+  verifyLifecycleFreshness,
   evaluateSweepCandidates,
 } = await import(pathToFileURL(BOARD_MJS).href);
 const {
@@ -113,10 +115,12 @@ function createMockBoardServer() {
   const clientIds = new Map();
   let failThreadsOnce = false;
   let failLabelsOnce = false;
+  let failEventsStatus = 0;
   let forceTruncated = false;
   let simulatePostRace = null;
   let onBeforeLabel = null;
   const threadEvents = new Map(); // threadId -> Array<event>
+  const channelEvents = new Map(); // channel -> Array<event>
   let nextEventSeq = 0;
   const DEFAULT_PRINCIPAL = "usr_test";
 
@@ -277,6 +281,7 @@ function createMockBoardServer() {
         by: reqBy,
         attachments: atts,
         createdAt: nextIso(),
+        version: 1,
         revision: 1,
         noSync: Boolean(body.noSync),
       };
@@ -292,7 +297,8 @@ function createMockBoardServer() {
       const msg = messages.get(editMatch[1]);
       if (!msg) return json(404, { error: { code: "message_not_found", message: "not found" } });
       msg.text = body.text;
-      msg.revision += 1;
+      msg.version = Math.max(msg.version || 1, msg.revision || 1) + 1;
+      msg.revision = msg.version;
       return json(200, { ok: true });
     }
 
@@ -324,26 +330,38 @@ function createMockBoardServer() {
       for (const k of body.unset || []) {
         delete msg.labels[k];
       }
+      msg.version = Math.max(msg.version || 1, msg.revision || 1) + 1;
       const tid = msg.re || msg.id;
-      if (!threadEvents.has(tid)) threadEvents.set(tid, []);
-      threadEvents.get(tid).push({
+      const ev = {
         cursor: String(++nextEventSeq),
         type: "labels.changed",
         createdAt: nextIso(),
         payload: {
+          id: msg.id,
           ...(body.set ? { set: { ...body.set } } : {}),
           ...(body.unset ? { unset: [...body.unset] } : {}),
         },
         message: msg,
-      });
+      };
+      if (!threadEvents.has(tid)) threadEvents.set(tid, []);
+      threadEvents.get(tid).push(ev);
+      if (!channelEvents.has(msg.channel)) channelEvents.set(msg.channel, []);
+      channelEvents.get(msg.channel).push(ev);
       return json(200, { ok: true, labels: msg.labels });
     }
 
     // GET /events
     if (req.method === "GET" && u.pathname === "/events") {
+      if (failEventsStatus) {
+        const st = failEventsStatus;
+        return json(st, { error: { code: st === 501 ? "not_supported" : "internal", message: `simulated ${st}` } });
+      }
+      const chan = u.searchParams.get("channel");
       const reId = u.searchParams.get("re");
       const lastN = Number.parseInt(u.searchParams.get("last") || "0", 10);
-      const list = reId ? threadEvents.get(reId) || [] : [];
+      let list = [];
+      if (reId) list = threadEvents.get(reId) || [];
+      else if (chan) list = channelEvents.get(chan) || [];
       const events = lastN > 0 ? list.slice(-lastN) : list;
       const cursor = events.length ? events[events.length - 1].cursor : String(nextEventSeq);
       return json(200, { events, cursor });
@@ -457,10 +475,12 @@ function createMockBoardServer() {
     messages,
     attachments,
     threadEvents,
+    channelEvents,
     makeBy,
     seedMessage,
     seedAttachment,
     setOnBeforeLabel(fn) { onBeforeLabel = fn; },
+    setFailEventsStatus(st) { failEventsStatus = st; },
     setFailDownload: (ids) => {
       failDownloadIds = new Set(ids);
     },
@@ -1585,6 +1605,12 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     const strayPos = parseSweepArgs(["sweep", "extra-arg", "--json"]);
     assert.match(strayPos.flagError || "", /unexpected argument.*extra-arg/);
 
+    const slashChan = parseSweepArgs(["sweep", "--channel", "/", "--apply", "--dry-run", "--json"]);
+    assert.match(slashChan.flagError || "", /--channel must be a valid channel name/);
+
+    const blankChan = parseSweepArgs(["sweep", "--channel", "   ", "--json"]);
+    assert.match(blankChan.flagError || "", /--channel requires/);
+
     // Ownership checks fail closed.
     const me = { principal: "usr_a", actor: "usr_a" };
     assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_a", profile: "app-dev" } }, me), true);
@@ -1593,17 +1619,51 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_a", profile: null } }, me), false);
     assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" } }, me), false);
 
-    // Lifecycle label event extraction ignores non-lifecycle keys (machine/branch) and picks up state/closed.
+    // Lifecycle label event extraction and fail-closed freshness verification.
+    assert.equal(hasUneditedRootChanges({ version: 4, revision: 4 }), false);
+    assert.equal(hasUneditedRootChanges({ version: 5, revision: 4 }), true);
+    assert.equal(hasUneditedRootChanges({ revision: 1 }), true);
     assert.equal(
-      extractLatestLifecycleLabelMs([
-        { type: "labels.changed", createdAt: "2026-12-15T10:00:00.000Z", payload: { set: { state: "working" } } },
-        { type: "labels.changed", createdAt: "2026-12-15T11:30:00.000Z", payload: { set: { machine: "box2" } } },
-      ]),
+      extractLatestLifecycleLabelMs(
+        [
+          { type: "labels.changed", createdAt: "2026-12-15T10:00:00.000Z", payload: { id: "m1", set: { state: "working" } } },
+          { type: "labels.changed", createdAt: "2026-12-15T11:30:00.000Z", payload: { id: "m1", set: { machine: "box2" } } },
+          { type: "labels.changed", createdAt: "2026-12-15T11:45:00.000Z", payload: { id: "m2", set: { state: "working" } } },
+        ],
+        "m1",
+      ),
       Date.parse("2026-12-15T10:00:00.000Z"),
     );
 
     const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
     const isoAgo = (ms) => new Date(nowMs - ms).toISOString();
+    const staleEntry = { id: "m1", activityMs: nowMs - 10 * 86_400_000, thresholdMs: 7 * 86_400_000 };
+    assert.equal(
+      verifyLifecycleFreshness(staleEntry, { version: 2, revision: 2 }, { ok: false, reason: "events_unavailable" }, nowMs).status,
+      "verified",
+    );
+    assert.deepEqual(
+      verifyLifecycleFreshness(staleEntry, { version: 3, revision: 2 }, { ok: false, reason: "events_unavailable" }, nowMs),
+      { status: "unverified", reason: "events_unavailable" },
+    );
+    assert.deepEqual(
+      verifyLifecycleFreshness(
+        staleEntry,
+        { version: 68, revision: 2 },
+        { ok: true, events: [], complete: false, oldestMs: nowMs - 2 * 3_600_000 },
+        nowMs,
+      ),
+      { status: "unverified", reason: "events_window_truncated" },
+    );
+    assert.equal(
+      verifyLifecycleFreshness(
+        staleEntry,
+        { version: 68, revision: 2 },
+        { ok: true, events: [], complete: false, oldestMs: nowMs - 8 * 86_400_000 },
+        nowMs,
+      ).status,
+      "verified",
+    );
     const threads = [
       // Exactly at 7d boundary -> NOT swept (strict >)
       { message: { id: "t_eq", labels: { seat: "eq-seat", state: "working" }, createdAt: isoAgo(7 * 86_400_000) }, last: null },
@@ -1679,25 +1739,51 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     backdate("mk-reopen", 10 * 86_400_000);
     backdate("mk-race", 9 * 86_400_000);
 
-    // Record a recent label-only reopen event on mk-reopen (editedAt stays null, root stays 10d old).
+    // Record a recent label-only reopen event on mk-reopen (editedAt stays null, root stays 10d old, version > revision).
     const reopenMsg = [...mock.messages.values()].find((m) => m.channel === sweepChan && m.labels?.seat === "mk-reopen");
-    mock.threadEvents.set(reopenMsg.id, [
-      {
-        cursor: "9990",
-        type: "labels.changed",
-        createdAt: new Date(Date.now() - 10 * 60_000).toISOString(),
-        payload: { set: { state: "working" }, unset: ["closed"] },
-        message: reopenMsg,
-      },
-    ]);
+    reopenMsg.version = (reopenMsg.revision || 1) + 1;
+    const reopenEv = {
+      cursor: "9990",
+      type: "labels.changed",
+      createdAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      payload: { id: reopenMsg.id, set: { state: "working" }, unset: ["closed"] },
+      message: reopenMsg,
+    };
+    mock.threadEvents.set(reopenMsg.id, [reopenEv]);
+    if (!mock.channelEvents.has(sweepChan)) mock.channelEvents.set(sweepChan, []);
+    mock.channelEvents.get(sweepChan).push(reopenEv);
 
-    // Strict flag validation: bad duration, missing value, --seat --dry-run --apply, typo flag, =value syntax.
+    // Verify fail-closed behavior when /events returns 500 or 501, or when >100 recent unrelated
+    // channel events push the reopen outside the 100-event window.
+    mock.setFailEventsStatus(500);
+    const previewErr500 = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
+    mock.setFailEventsStatus(501);
+    const previewErr501 = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
+    mock.setFailEventsStatus(0);
+
+    const savedChanEvents = [...mock.channelEvents.get(sweepChan)];
+    const flooded = [...savedChanEvents];
+    for (let n = 0; n < 105; n++) {
+      flooded.push({
+        cursor: String(10000 + n),
+        type: "labels.changed",
+        createdAt: new Date(Date.now() - 60_000 + n * 100).toISOString(),
+        payload: { id: reopenMsg.id, set: { branch: `b-${n}` } },
+        message: reopenMsg,
+      });
+    }
+    mock.channelEvents.set(sweepChan, flooded);
+    const previewFlooded = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
+    mock.channelEvents.set(sweepChan, savedChanEvents);
+
+    // Strict flag validation: bad duration, missing value, --seat --dry-run --apply, typo flag, slash channel, =value syntax.
     const badFlag = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--older-than", "0d", "--json"]));
     const missingVal = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--done-older-than", "--apply", "--json"]));
     const swallowedDryRun = JSON.parse(
       await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--seat", "--dry-run", "--apply", "--json"]),
     );
     const typoChan = JSON.parse(await runBoard(mkHome, ["sweep", "--chanel", sweepChan, "--json"]));
+    const slashChanOut = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", "/", "--apply", "--dry-run", "--json"]));
     const eqDry = JSON.parse(
       await runBoard(mkHome, ["sweep", `--channel=${sweepChan}`, "--older-than=30d", "--apply", "--dry-run", "--json"]),
     );
@@ -1725,16 +1811,25 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     const appliedCos = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--include-cos", "--apply", "--json"]));
     const afterCos = JSON.parse(await runBoard(mkHome, ["read", "--channel", sweepChan, "--limit", "20", "--json"]));
 
-    check("sweep enforces strict flags, principal ownership, label-reopen protection, atomic preconditions, and CoS guard", () => {
+    check("sweep enforces strict flags, principal ownership, fail-closed label freshness, atomic preconditions, and CoS guard", () => {
       assert.match(badFlag.error || "", /invalid --older-than/);
       assert.match(missingVal.error || "", /--done-older-than requires a duration/);
       assert.match(swallowedDryRun.error || "", /--seat requires a seat name/);
       assert.match(typoChan.error || "", /unknown or unsupported flag.*--chanel/);
+      assert.match(slashChanOut.error || "", /--channel must be a valid channel name/);
       assert.equal(eqDry.mode, "dry-run");
       assert.equal(eqDry.olderThan, "30d");
       assert.equal(eqDry.channel, sweepChan);
       assert.equal(dryClamp.mode, "dry-run");
       assert.equal(dryClamp.doneOlderThan, "12h", "omitted --done-older-than should clamp to smaller --older-than");
+
+      // Fail-closed on /events 500, 501, and >100-event window truncation inside freshness threshold.
+      assert.ok(previewErr500.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_unavailable"));
+      assert.ok(!previewErr500.candidates.some((c) => c.seat === "mk-reopen"));
+      assert.ok(previewErr501.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_unavailable"));
+      assert.ok(!previewErr501.candidates.some((c) => c.seat === "mk-reopen"));
+      assert.ok(previewFlooded.skippedUnverified.some((u) => u.seat === "mk-reopen" && u.unverifiedReason === "events_window_truncated"));
+      assert.ok(!previewFlooded.candidates.some((c) => c.seat === "mk-reopen"));
 
       assert.equal(preview.mode, "preview");
       assert.deepEqual(preview.candidates.map((c) => c.seat).sort(), ["mk-done", "mk-old", "mk-race"]);
@@ -1974,8 +2069,15 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       );
       const reopenRootId = reopenRead.threads.find((t) => t.message?.labels?.seat === "sw-reopen")?.message?.id;
       assert.ok(reopenRootId, "expected sw-reopen root thread on real SQLite server");
-      const sqlClient = sdkBoard({ url: localUrl });
-      await sqlClient.label(reopenRootId, { set: { state: "blocked" } });
+      const reopenRes = await fetch(
+        `${localUrl}/messages/${encodeURIComponent(reopenRootId)}/labels`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ set: { state: "blocked" } }),
+        },
+      );
+      assert.ok(reopenRes.ok, `expected 200 relabeling sw-reopen, got ${reopenRes.status}`);
 
       const frozenNow = cutoffMs + 86_400_000;
       const frozenEnv = {
