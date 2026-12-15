@@ -992,9 +992,105 @@ if [ -f "$DIR/sync-repo.sh" ]; then
   grep -q 'Git cannot re-include' "$SCRATCH/gidir.log" \
     && bad ".gitignore check wrongly calls .claude/* a directory-level ignore" \
     || ok ".gitignore check does not mistake .claude/* for a directory-level ignore"
+  printf '.claude/*\n!.claude/agents/\n.claude/\n' > "$DOWN/.gitignore"
+  bash "$DIR/sync-repo.sh" "$DOWN" --dry-run > "$SCRATCH/giboth.log" 2>&1
+  grep -q 'Git cannot re-include' "$SCRATCH/giboth.log" \
+    && ok ".gitignore check still flags .claude/ even when .claude/* also appears" \
+    || bad ".gitignore check let .claude/* mask a later .claude/ ignore"
 else
   bad "sync-repo.sh missing"
 fi
+
+# ---------------------------------------------------------------------------
+section "seat-launch.mjs and ~/.local/bin/{cos,seat} launchers"
+# ---------------------------------------------------------------------------
+SL_HOME="$SCRATCH/sl-home"; mkdir -p "$SL_HOME/.local/bin"
+# Pre-seed an operator-owned `cos` binary to confirm install.sh never clobbers it.
+printf '#!/usr/bin/env bash\necho operator-cos\n' > "$SL_HOME/.local/bin/cos"
+chmod +x "$SL_HOME/.local/bin/cos"
+HOME="$SL_HOME" AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 bash "$DIR/install.sh" > "$SCRATCH/sl-install.log" 2>&1
+grep -q 'operator-cos' "$SL_HOME/.local/bin/cos" \
+  && ok "install.sh leaves non-agent-kit-owned ~/.local/bin/cos untouched" \
+  || bad "install.sh overwrote operator-owned ~/.local/bin/cos"
+[ -x "$SL_HOME/.local/bin/seat" ] && head -n 3 "$SL_HOME/.local/bin/seat" | grep -q '^# agent-kit-owned' \
+  && ok "install.sh installs executable agent-kit-owned ~/.local/bin/seat shim" \
+  || bad "install.sh failed to install ~/.local/bin/seat shim"
+
+# Fresh HOME install creates both shims.
+SL_HOME2="$SCRATCH/sl-home2"; mkdir -p "$SL_HOME2"
+HOME="$SL_HOME2" AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 bash "$DIR/install.sh" > "$SCRATCH/sl-install2.log" 2>&1
+[ -x "$SL_HOME2/.local/bin/cos" ] && [ -x "$SL_HOME2/.local/bin/seat" ] \
+  && ok "fresh install creates both ~/.local/bin/cos and ~/.local/bin/seat" \
+  || bad "fresh install missing ~/.local/bin/cos or seat"
+
+# Test XX-cos initials derivation, worktree resolution, existing-prefix reuse, numbered slots, ops, and priming.
+SL_REPO="$SCRATCH/acme-portal"; mkdir -p "$SL_REPO"
+git -C "$SL_REPO" init -q -b main
+git -C "$SL_REPO" config user.email "test@example.com"
+git -C "$SL_REPO" config user.name "Test"
+touch "$SL_REPO/README.md" && git -C "$SL_REPO" add README.md && git -C "$SL_REPO" commit -q -m init
+SL_WT="$SL_REPO/.claude/worktrees/wt-feature"
+git -C "$SL_REPO" worktree add -q -b feat/test "$SL_WT"
+
+SL_OUT=$(cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --dry-run --json)
+node -e '
+  const p = JSON.parse(process.argv[1]);
+  if (p.seat !== "ap-cos" || p.role !== "cos" || p.project !== "acme-portal" || !p.prime || !p.prime.includes("board.py checkin") || !p.prime.includes("inbox --unread")) {
+    process.exit(1);
+  }
+' "$SL_OUT" \
+  && ok "cos derives two-letter XX-cos (ap-cos) and includes startup prime prompt" \
+  || bad "cos derivation/prime failed: $SL_OUT"
+
+SL_WT_OUT=$(cd "$SL_WT" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" dev2 --dry-run --json)
+node -e '
+  const p = JSON.parse(process.argv[1]);
+  if (p.seat !== "ap-dev2" || p.role !== "dev" || p.project !== "acme-portal") process.exit(1);
+' "$SL_WT_OUT" \
+  && ok "seat dev2 inside a worktree resolves main project and numbered slot (ap-dev2)" \
+  || bad "worktree seat dev2 failed: $SL_WT_OUT"
+
+# Pre-existing custom prefix (e.g. `vb-cos.md`) must be reused by both `cos` and `seat review`.
+mkdir -p "$SL_HOME2/dev/handoffs/acme-portal"
+printf '# handoff\n' > "$SL_HOME2/dev/handoffs/acme-portal/custom-cos.md"
+SL_REUSE=$(cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" --dry-run --json)
+SL_INHERIT=$(cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" review --dry-run --json)
+node -e '
+  const a = JSON.parse(process.argv[1]);
+  const b = JSON.parse(process.argv[2]);
+  if (a.seat !== "custom-cos" || a.source !== "existing-seat" || b.seat !== "custom-review" || b.source !== "existing-cos-prefix") process.exit(1);
+' "$SL_REUSE" "$SL_INHERIT" \
+  && ok "cos reuses existing handoff prefix and seat review inherits it (custom-review)" \
+  || bad "existing prefix reuse failed: $SL_REUSE / $SL_INHERIT"
+
+# Explicit prefix override, --no-prime, passthrough args, and ops default channel.
+SL_EXP=$(cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/cos" vb --no-prime --dry-run --json -- --model opus)
+SL_OPS=$(cd "$SL_REPO" && HOME="$SL_HOME2" "$SL_HOME2/.local/bin/seat" ops --dry-run --json)
+node -e '
+  const a = JSON.parse(process.argv[1]);
+  const b = JSON.parse(process.argv[2]);
+  if (a.seat !== "vb-cos" || a.prime !== null || !a.claudeArgs.includes("--model") || !a.claudeArgs.includes("opus")) process.exit(1);
+  if (b.seat !== "ops" || b.role !== "ops" || !b.prime.includes("--channel agent-kit/status")) process.exit(1);
+' "$SL_EXP" "$SL_OPS" \
+  && ok "explicit prefix, --no-prime, -- passthrough, and ops --channel agent-kit/status work" \
+  || bad "explicit/ops launch plan failed: $SL_EXP / $SL_OPS"
+
+# Verify real execution path using a fake claude binary via AGENT_KIT_CLAUDE_BIN.
+FAKE_CLAUDE="$SCRATCH/fake-claude.sh"
+cat > "$FAKE_CLAUDE" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_CLAUDE_LOG"
+EOF
+chmod +x "$FAKE_CLAUDE"
+FAKE_CLAUDE_LOG="$SCRATCH/fake-claude.log"
+(cd "$SL_REPO" && HOME="$SL_HOME2" AGENT_KIT_CLAUDE_BIN="$FAKE_CLAUDE" FAKE_CLAUDE_LOG="$FAKE_CLAUDE_LOG" "$SL_HOME2/.local/bin/cos" zx)
+grep -qx -- '--agent' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- 'cos' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- '-n' "$FAKE_CLAUDE_LOG" \
+  && grep -qx -- 'zx-cos' "$FAKE_CLAUDE_LOG" \
+  && grep -q -- 'board.py checkin' "$FAKE_CLAUDE_LOG" \
+  && ok "cos shim invokes claude with --agent cos -n zx-cos and startup prime prompt" \
+  || bad "fake claude invocation args wrong: $(cat "$FAKE_CLAUDE_LOG" 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
 printf '\n'

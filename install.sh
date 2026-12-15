@@ -137,11 +137,45 @@ for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/scripts/board.mjs" \
          "$HOME/.claude/scripts/board.py" \
          "$HOME/.claude/scripts/machine-registry.mjs" \
+         "$HOME/.claude/scripts/seat-launch.mjs" \
          "$HOME/.claude/rules/agent-kit-coordination.md" \
          "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
 done
 node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.claude/settings.json'));console.log('settings.json valid')"
+
+# Install one-word seat launchers (`cos` and `seat`) into ~/.local/bin.
+# Shared ground — like ~/.claude/workflows/, never overwrite a binary that does
+# not carry the agent-kit-owned marker.
+BIN_DIR="$HOME/.local/bin"
+BIN_MARKER="^# agent-kit-owned"
+mkdir -p "$BIN_DIR"
+install_shim() {
+  local cmd="$1"
+  local body="$2"
+  local dest="$BIN_DIR/$cmd"
+  if [ -e "$dest" ] && ! head -n 3 "$dest" | grep -Eq "$BIN_MARKER"; then
+    echo "  ! $cmd already exists in ~/.local/bin and is not agent-kit-owned — left untouched."
+    return 0
+  fi
+  printf '%s\n' "$body" > "$dest"
+  chmod +x "$dest"
+}
+install_shim "cos" '#!/usr/bin/env bash
+# agent-kit-owned
+exec node "$HOME/.claude/scripts/seat-launch.mjs" cos "$@"'
+install_shim "seat" '#!/usr/bin/env bash
+# agent-kit-owned
+exec node "$HOME/.claude/scripts/seat-launch.mjs" "$@"'
+echo "seat launchers installed to ~/.local/bin (cos, seat)"
+if [ -z "${AGENT_KIT_SKIP_VERIFY:-}" ]; then
+  case ":${PATH:-}:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+      echo "  ! ~/.local/bin is not on PATH; add: export PATH=\"\$HOME/.local/bin:\$PATH\""
+      ;;
+  esac
+fi
 
 # Behavior is verified by the suite, against the source tree. Skipped when the
 # suite is what invoked us — verify.sh runs install.sh against scratch HOMEs, and
