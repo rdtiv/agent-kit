@@ -2461,6 +2461,118 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
       },
     );
 
+    // (f) Stale pane A env-scoped status/checkout cannot hijack a replacement Claude card
+    // or roll over / edit another launch's (even yesterday's) card.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-stale-guard",
+      "--role",
+      "dev",
+      "--runtime",
+      "claude",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const staleEnv = {
+      ...process.env,
+      HOME: rtHome,
+      BOARD_URL: boardUrl,
+      BOARD_TOKEN: "test-token",
+      AGENT_KIT_SEAT: "rm-stale-guard",
+      AGENT_KIT_ROLE: "dev",
+      AGENT_KIT_RUNTIME: "grok",
+      AGENT_KIT_LAUNCH_ID: "oldA1111",
+    };
+    const { stdout: staleStatusOnClaude } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "status", "working", "stale A must not hijack claude", "--seat", "rm-stale-guard", "--project", "rt-mock-repo"],
+      { cwd: rtRepo, env: staleEnv },
+    );
+    const { stdout: staleCheckoutOnClaude } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "checkout", "stale A exit", "--if-open", "--seat", "rm-stale-guard", "--project", "rt-mock-repo"],
+      { cwd: rtRepo, env: staleEnv },
+    );
+    const rAfterStaleClaude = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "30", "--json"]));
+
+    // Stale A against B's yesterday card must NOT roll it over or edit it.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-yest-b",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "newB2222",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const yestBRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && !m.re && m.labels.seat === "rm-yest-b" && m.labels.closed !== "true",
+    );
+    assert.ok(yestBRoot);
+    yestBRoot.createdAt = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+    const { stdout: staleStatusOnYestB } = await execFileAsync(
+      process.execPath,
+      [BOARD_MJS, "status", "working", "stale A must not rollover B", "--seat", "rm-yest-b", "--project", "rt-mock-repo"],
+      {
+        cwd: rtRepo,
+        env: {
+          ...staleEnv,
+          AGENT_KIT_SEAT: "rm-yest-b",
+          AGENT_KIT_LAUNCH_ID: "oldA1111",
+        },
+      },
+    );
+    const rAfterStaleYestB = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "30", "--json"]));
+
+    // (g) Launch A checkout must NOT delete a newer Claude local thread file or handoff.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-local-race",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA777",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const raceTf = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-local-race.json");
+    const raceHandoffDir = join(rtHome, "dev", "handoffs", "rt-mock-repo");
+    mkdirSync(raceHandoffDir, { recursive: true });
+    const raceHandoff = join(raceHandoffDir, "rm-local-race.md");
+    writeFileSync(raceHandoff, "# Newer Claude handoff\n");
+    writeFileSync(
+      raceTf,
+      JSON.stringify({
+        channel: rtChan,
+        thread: "newer-claude-thread-id",
+        at: "12:00",
+        role: "dev",
+        machine: "test-host",
+        state: "working",
+      }),
+    );
+    await runBoard(rtHome, [
+      "checkout",
+      "launch A closing",
+      "--if-open",
+      "--seat",
+      "rm-local-race",
+      "--expect-launch",
+      "launchA777",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const claudeTfSurvived = existsSync(raceTf) && JSON.parse(readFileSync(raceTf, "utf8")).thread === "newer-claude-thread-id";
+    const claudeHandoffSurvived = existsSync(raceHandoff);
+
     check("launch ownership survives status creation/rollover, conditional SessionStart protects active owner, /new keeps handoff, and --flag=val + invalid --expect-launch behave strictly", () => {
       assert.equal(handoffSurvivedQuickNew, true, "intermediate Grok SessionEnd (/new) must preserve local handoff");
 
@@ -2492,6 +2604,26 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
 
       assert.doesNotMatch(eqRuntimeDry, /runtime=grok/, "--runtime=claude must override AGENT_KIT_RUNTIME=grok");
       assert.match(eqRuntimeDry, /seat=rm-eq-seat/);
+
+      assert.match(staleStatusOnClaude, /status skipped.*owned by another session/);
+      assert.match(staleCheckoutOnClaude, /no open thread owned by launch oldA1111/);
+      const claudeCard = rAfterStaleClaude.threads.find(
+        (t) => t.message.labels.seat === "rm-stale-guard" && t.message.labels.closed !== "true",
+      );
+      assert.ok(claudeCard, "stale pane A must not close replacement Claude card");
+      assert.equal(claudeCard.message.labels.runtime, undefined, "stale pane A must not stamp runtime=grok onto Claude card");
+      assert.equal(claudeCard.message.labels.launch_id, undefined, "stale pane A must not stamp launch_id onto Claude card");
+
+      assert.match(staleStatusOnYestB, /status skipped.*owned by another session/);
+      const yestBOpen = rAfterStaleYestB.threads.filter(
+        (t) => t.message.labels.seat === "rm-yest-b" && t.message.labels.closed !== "true",
+      );
+      assert.equal(yestBOpen.length, 1, "stale pane A must not roll over B's yesterday card");
+      assert.equal(yestBOpen[0].message.id, yestBRoot.id);
+      assert.equal(yestBOpen[0].message.labels.launch_id, "newB2222");
+
+      assert.equal(claudeTfSurvived, true, "launch A checkout must not delete newer Claude thread file");
+      assert.equal(claudeHandoffSurvived, true, "launch A checkout must not archive newer Claude handoff");
     });
   }
 

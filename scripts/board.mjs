@@ -1681,9 +1681,18 @@ async function cmdStatus(ctx) {
     return;
   }
 
+  const explicitExpect = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied && !explicitExpect) {
+    console.log("board: invalid --expect-launch value; skipping status");
+    return;
+  }
+
   const b = await openBoard();
   if (!b) return;
   const client = b.as(profile);
+
+  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
+  const guardLaunchId = explicitExpect || (!opts.launchId ? envLaunchId : null);
 
   // Verify the live open thread on Board so a stale local cache from another Mac's
   // checkout/checkin never writes onto a closed thread or leaves the active root stale.
@@ -1692,15 +1701,27 @@ async function cmdStatus(ctx) {
   let remoteRuntime = null;
   let remoteLaunchId = null;
   const lookup = await findOpenSeatThreads(b, home, seat);
+  let ownedThreads = lookup.ok ? lookup.threads : [];
   if (lookup.ok) {
-    const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
+    if (guardLaunchId && lookup.threads.length > 0) {
+      ownedThreads = lookup.threads.filter(
+        (t) => (t.message.labels?.launch_id || "") === guardLaunchId,
+      );
+      if (ownedThreads.length === 0) {
+        console.log(
+          `board: status skipped (${seat} is currently owned by another session, not launch ${guardLaunchId})`,
+        );
+        return;
+      }
+    }
+    const liveMatch = threadId ? ownedThreads.find((t) => t.message.id === threadId) : null;
     if (liveMatch) {
       prevState = liveMatch.message.labels?.state || null;
       remoteMachine = liveMatch.message.labels?.machine || null;
       remoteRuntime = liveMatch.message.labels?.runtime || null;
       remoteLaunchId = liveMatch.message.labels?.launch_id || null;
-    } else if (lookup.threads.length > 0) {
-      const live = lookup.threads[0].message;
+    } else if (ownedThreads.length > 0) {
+      const live = ownedThreads[0].message;
       threadId = live.id;
       prevState = live.labels?.state || null;
       remoteMachine = live.labels?.machine || null;
@@ -1708,7 +1729,7 @@ async function cmdStatus(ctx) {
       remoteLaunchId = live.labels?.launch_id || null;
       info.machine = machine;
     } else {
-      // Cached thread was closed elsewhere; start a fresh open thread.
+      // Cached thread was closed elsewhere (or offline startup); start a fresh open thread.
       threadId = null;
       prevState = null;
       info.machine = machine;
@@ -1723,18 +1744,18 @@ async function cmdStatus(ctx) {
   let rollFrom = null;
   let rollScan = null;
   if (threadId && state !== "off") {
-    const liveRoot = lookup.threads.find((t) => t.message.id === threadId)?.message;
+    const liveRoot = ownedThreads.find((t) => t.message.id === threadId)?.message;
     if (liveRoot && startedBeforeToday(liveRoot)) {
-      const todayCard = lookup.threads.find((t) => !startedBeforeToday(t.message))?.message;
+      const todayCard = ownedThreads.find((t) => !startedBeforeToday(t.message))?.message;
       if (todayCard) {
-        // Another Mac already started today's card: post there.
+        // Another Mac (or same owner) already started today's card: post there.
         threadId = todayCard.id;
         prevState = todayCard.labels?.state || null;
         remoteMachine = todayCard.labels?.machine || null;
         remoteRuntime = todayCard.labels?.runtime || null;
         remoteLaunchId = todayCard.labels?.launch_id || null;
       } else {
-        const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
+        const earlier = ownedThreads.filter((t) => startedBeforeToday(t.message));
         rollScan = await scanEarlierCards(b, earlier, seat);
         if (rollScan) {
           rollFrom = earlier;
@@ -1745,7 +1766,6 @@ async function cmdStatus(ctx) {
     }
   }
 
-  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
   const carriedLaunchId =
     effectiveRuntime === "claude"
       ? null
@@ -1978,13 +1998,16 @@ async function cmdCheckout(ctx) {
   if (!b) return;
   const client = b.as(profile);
 
-  const expectLaunch = sanitizeLaunchId(opts.expectLaunch);
-  if (opts.expectLaunchSupplied && !expectLaunch) {
+  const explicitExpect = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied && !explicitExpect) {
     console.log("board: invalid --expect-launch value; skipping checkout");
     return;
   }
+  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
+  const expectLaunch = explicitExpect || (!opts.launchId ? envLaunchId : null);
   let extraOpen = [];
   let otherOpenCount = 0;
+  const closedThreadIds = new Set();
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
     if (expectLaunch) {
@@ -2062,6 +2085,8 @@ async function cmdCheckout(ctx) {
     if (replyRes.status === "rejected") {
       console.log(`board: check-out closed the thread, but the reply failed: ${errMsg(replyRes.reason)}`);
     }
+    closedThreadIds.add(threadId);
+    for (const dup of extraOpen) closedThreadIds.add(dup.message.id);
   } else {
     try {
       await client.post(home, {
@@ -2080,10 +2105,15 @@ async function cmdCheckout(ctx) {
     }
   }
 
-  const latestLocal = readThreadFile(tf);
+  const tfExists = existsSync(tf);
+  const latestLocal = tfExists ? readThreadFile(tf) : {};
+  const localMatchesClosed =
+    latestLocal.launchId === expectLaunch &&
+    Boolean(latestLocal.thread) &&
+    closedThreadIds.has(latestLocal.thread);
   const canCleanLocal =
     !expectLaunch ||
-    (otherOpenCount === 0 && (!latestLocal.launchId || latestLocal.launchId === expectLaunch));
+    (otherOpenCount === 0 && closedThreadIds.size > 0 && (localMatchesClosed || !tfExists));
   if (canCleanLocal) {
     try {
       unlinkSync(tf);
