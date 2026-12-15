@@ -135,7 +135,7 @@ if (!noBoard && !recentLaunchCheckin && existsSync(boardScript)) {
     role,
     "--runtime",
     runtime,
-    ...(launchId ? ["--launch-id", launchId] : []),
+    ...(launchId ? ["--launch-id", launchId, "--expect-launch", launchId] : []),
     ...(role === "ops" ? ["--channel", "agent-kit/status"] : []),
   ];
   try {

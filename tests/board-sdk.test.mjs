@@ -2369,6 +2369,130 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
 
       assert.ok(reminderTimingMs < 2500, `board-reminder.mjs returned quickly (${reminderTimingMs}ms)`);
     });
+
+    // 18c. Launch ownership continuity across status creation/rollover, conditional hook re-checkin,
+    // --keep-handoff across /new, equals-form flags, and fail-closed invalid --expect-launch.
+    // (a) Quick /new preserved the seeded local handoff (via --keep-handoff in runtime-session-end.mjs).
+    const handoffSurvivedQuickNew = existsSync(handoffPath);
+
+    // (b) Stale pane A firing a late SessionStart (after 30s) must NOT overwrite live launch B.
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: {
+        ...process.env,
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-relaunch",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchA111",
+        AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
+        GROK_HOOK_EVENT: "SessionStart",
+      },
+    });
+    const rAfterStaleStart = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (c) Invalid --expect-launch fails closed (does NOT fall through to unconditional checkout).
+    const invalidExpectOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat=rm-relaunch",
+      "--expect-launch=bad id!",
+      "--project=rt-mock-repo",
+    ]);
+    const rAfterInvalidExpect = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (d) status-created card (simulating missed pre-checkin) -> midnight rollover -> --expect-launch checkout.
+    await runBoard(
+      rtHome,
+      ["status", "working", "first status after offline checkin", "--project", "rt-mock-repo"],
+      {
+        AGENT_KIT_SEAT: "rm-status-own",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchS999",
+      },
+    );
+    const statusTfPath = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-status-own.json");
+    const statusTfInitial = JSON.parse(readFileSync(statusTfPath, "utf8"));
+    // Backdate the status-created root to yesterday so the next status triggers midnight rollover!
+    const statusRootBeforeRoll = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-status-own" && !m.re && m.labels?.closed !== "true",
+    );
+    statusRootBeforeRoll.createdAt = new Date(Date.now() - 36 * 3_600_000).toISOString();
+    await runBoard(
+      rtHome,
+      ["status", "working", "rolled over after midnight", "--project", "rt-mock-repo"],
+      {
+        AGENT_KIT_SEAT: "rm-status-own",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchS999",
+      },
+    );
+    const statusTfRolled = JSON.parse(readFileSync(statusTfPath, "utf8"));
+    const rRolled = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+    const statusCheckoutOut = await runBoard(rtHome, [
+      "checkout",
+      "session closed",
+      "--if-open",
+      "--seat=rm-status-own",
+      "--expect-launch=launchS999",
+      "--project=rt-mock-repo",
+    ]);
+    const rStatusClosed = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
+
+    // (e) board.py --runtime=claude and --seat=rm-eq-seat override env cleanly (equals-form parsing).
+    const { stdout: eqRuntimeDry } = await execFileAsync(
+      "python3",
+      [join(REPO_DIR, "scripts", "board.py"), "checkin", "--runtime=claude", "--seat=rm-eq-seat", "--dry-run"],
+      {
+        cwd: rtRepo,
+        env: {
+          ...process.env,
+          HOME: rtHome,
+          AGENT_KIT_SEAT: "rm-env-seat",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+        },
+      },
+    );
+
+    check("launch ownership survives status creation/rollover, conditional SessionStart protects active owner, /new keeps handoff, and --flag=val + invalid --expect-launch behave strictly", () => {
+      assert.equal(handoffSurvivedQuickNew, true, "intermediate Grok SessionEnd (/new) must preserve local handoff");
+
+      const liveAfterStale = rAfterStaleStart.threads.find(
+        (t) => t.message.labels.seat === "rm-relaunch" && t.message.labels.closed !== "true",
+      );
+      assert.ok(liveAfterStale);
+      assert.equal(liveAfterStale.message.labels.launch_id, "launchB222", "stale pane A late SessionStart must not steal ownership from B");
+
+      assert.match(invalidExpectOut, /invalid --expect-launch value; skipping checkout/);
+      const liveAfterInvalid = rAfterInvalidExpect.threads.find(
+        (t) => t.message.labels.seat === "rm-relaunch" && t.message.labels.closed !== "true",
+      );
+      assert.ok(liveAfterInvalid, "invalid --expect-launch must fail closed and leave thread open");
+      assert.equal(liveAfterInvalid.message.labels.state, "working");
+
+      assert.equal(statusTfInitial.launchId, "launchS999", "status-created card must cache launchId");
+      assert.equal(statusTfRolled.launchId, "launchS999", "midnight-rolled-over card must preserve launchId");
+      const rolledOpen = rRolled.threads.find(
+        (t) => t.message.labels.seat === "rm-status-own" && t.message.labels.closed !== "true",
+      );
+      assert.ok(rolledOpen, "midnight rollover must create a fresh open thread");
+      assert.equal(rolledOpen.message.labels.launch_id, "launchS999", "rolled-over root must carry launch_id");
+      assert.match(statusCheckoutOut, /checked out/);
+      const statusStillOpen = rStatusClosed.threads.some(
+        (t) => t.message.labels.seat === "rm-status-own" && t.message.labels.closed !== "true",
+      );
+      assert.equal(statusStillOpen, false, "expect-launch checkout must close status-rolled-over thread");
+
+      assert.doesNotMatch(eqRuntimeDry, /runtime=grok/, "--runtime=claude must override AGENT_KIT_RUNTIME=grok");
+      assert.match(eqRuntimeDry, /seat=rm-eq-seat/);
+    });
   }
 
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).

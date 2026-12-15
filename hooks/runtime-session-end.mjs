@@ -109,6 +109,7 @@ const args = [
   "checkout",
   "session closed",
   "--if-open",
+  "--keep-handoff",
   "--seat",
   seat,
   "--role",

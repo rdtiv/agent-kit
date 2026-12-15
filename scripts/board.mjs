@@ -1167,7 +1167,52 @@ async function printRecentThreads(b, channel, limit = 8) {
   }
 }
 
+const PARSE_VALUE_FLAGS = new Set([
+  "--channel",
+  "--seat",
+  "--project",
+  "--role",
+  "--runtime",
+  "--launch-id",
+  "--expect-launch",
+  "--attach",
+  "--id",
+  "--limit",
+  "--label",
+  "--machine",
+  "--tier",
+  "--root",
+  "--cap",
+  "--repo",
+  "--os",
+  "--cli",
+  "--wait",
+  "--after",
+  "--mark-read",
+  "--older-than",
+  "--done-older-than",
+]);
+
+function expandEqualsFlags(rawArgv) {
+  const expanded = [];
+  for (const a of rawArgv) {
+    if (typeof a === "string" && a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 2) {
+        const flag = a.slice(0, eq);
+        if (PARSE_VALUE_FLAGS.has(flag)) {
+          expanded.push(flag, a.slice(eq + 1));
+          continue;
+        }
+      }
+    }
+    expanded.push(a);
+  }
+  return expanded;
+}
+
 function parseArgs(rawArgv) {
+  const argv = expandEqualsFlags(rawArgv);
   const args = [];
   const opts = {
     dry: false,
@@ -1183,7 +1228,9 @@ function parseArgs(rawArgv) {
     runtime: null,
     launchId: null,
     expectLaunch: null,
+    expectLaunchSupplied: false,
     ifOpen: false,
+    keepHandoff: false,
     attach: null,
     id: null,
     limit: 20,
@@ -1204,8 +1251,8 @@ function parseArgs(rawArgv) {
     apply: false,
   };
 
-  for (let i = 0; i < rawArgv.length; i++) {
-    const a = rawArgv[i];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
     if (a === "--dry-run") {
       opts.dry = true;
     } else if (a === "--no-sync") {
@@ -1224,59 +1271,62 @@ function parseArgs(rawArgv) {
       opts.apply = true;
     } else if (a === "--if-open") {
       opts.ifOpen = true;
-    } else if (a === "--channel" && i + 1 < rawArgv.length) {
-      opts.channel = rawArgv[++i];
-    } else if (a === "--seat" && i + 1 < rawArgv.length) {
-      opts.seat = rawArgv[++i];
-    } else if (a === "--project" && i + 1 < rawArgv.length) {
-      opts.project = rawArgv[++i];
-    } else if (a === "--role" && i + 1 < rawArgv.length) {
-      opts.role = rawArgv[++i];
-    } else if (a === "--runtime" && i + 1 < rawArgv.length) {
-      opts.runtime = rawArgv[++i];
-    } else if (a === "--launch-id" && i + 1 < rawArgv.length) {
-      opts.launchId = rawArgv[++i];
-    } else if (a === "--expect-launch" && i + 1 < rawArgv.length) {
-      opts.expectLaunch = rawArgv[++i];
-    } else if (a === "--attach" && i + 1 < rawArgv.length) {
-      opts.attach = rawArgv[++i];
-    } else if (a === "--id" && i + 1 < rawArgv.length) {
-      opts.id = rawArgv[++i];
-    } else if (a === "--limit" && i + 1 < rawArgv.length) {
-      const n = Number.parseInt(rawArgv[++i], 10);
+    } else if (a === "--keep-handoff") {
+      opts.keepHandoff = true;
+    } else if (a === "--channel" && i + 1 < argv.length) {
+      opts.channel = argv[++i];
+    } else if (a === "--seat" && i + 1 < argv.length) {
+      opts.seat = argv[++i];
+    } else if (a === "--project" && i + 1 < argv.length) {
+      opts.project = argv[++i];
+    } else if (a === "--role" && i + 1 < argv.length) {
+      opts.role = argv[++i];
+    } else if (a === "--runtime" && i + 1 < argv.length) {
+      opts.runtime = argv[++i];
+    } else if (a === "--launch-id" && i + 1 < argv.length) {
+      opts.launchId = argv[++i];
+    } else if (a === "--expect-launch") {
+      opts.expectLaunchSupplied = true;
+      opts.expectLaunch = i + 1 < argv.length ? argv[++i] : "";
+    } else if (a === "--attach" && i + 1 < argv.length) {
+      opts.attach = argv[++i];
+    } else if (a === "--id" && i + 1 < argv.length) {
+      opts.id = argv[++i];
+    } else if (a === "--limit" && i + 1 < argv.length) {
+      const n = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(n) && n > 0) opts.limit = n;
-    } else if (a === "--label" && i + 1 < rawArgv.length) {
-      const kv = rawArgv[++i];
+    } else if (a === "--label" && i + 1 < argv.length) {
+      const kv = argv[++i];
       const eq = kv.indexOf("=");
       if (eq > 0) opts.labels[kv.slice(0, eq)] = kv.slice(eq + 1);
-    } else if (a === "--machine" && i + 1 < rawArgv.length) {
-      opts.machine = rawArgv[++i];
-    } else if (a === "--tier" && i + 1 < rawArgv.length) {
-      opts.tier = rawArgv[++i];
-    } else if (a === "--root" && i + 1 < rawArgv.length) {
-      opts.roots.push(rawArgv[++i]);
-    } else if (a === "--cap" && i + 1 < rawArgv.length) {
-      opts.caps.push(rawArgv[++i]);
-    } else if (a === "--repo" && i + 1 < rawArgv.length) {
-      opts.repo = rawArgv[++i];
-    } else if (a === "--os" && i + 1 < rawArgv.length) {
-      opts.os = rawArgv[++i];
-    } else if (a === "--cli" && i + 1 < rawArgv.length) {
-      opts.cli = rawArgv[++i];
+    } else if (a === "--machine" && i + 1 < argv.length) {
+      opts.machine = argv[++i];
+    } else if (a === "--tier" && i + 1 < argv.length) {
+      opts.tier = argv[++i];
+    } else if (a === "--root" && i + 1 < argv.length) {
+      opts.roots.push(argv[++i]);
+    } else if (a === "--cap" && i + 1 < argv.length) {
+      opts.caps.push(argv[++i]);
+    } else if (a === "--repo" && i + 1 < argv.length) {
+      opts.repo = argv[++i];
+    } else if (a === "--os" && i + 1 < argv.length) {
+      opts.os = argv[++i];
+    } else if (a === "--cli" && i + 1 < argv.length) {
+      opts.cli = argv[++i];
     } else if (a === "--wait") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.wait = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.wait = argv[++i];
       else opts.flagError = "--wait requires a duration value (e.g. 30m)";
     } else if (a === "--after") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.after = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.after = argv[++i];
       else opts.flagError = "--after requires a cursor value";
     } else if (a === "--mark-read") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.markRead = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.markRead = argv[++i];
       else opts.flagError = "--mark-read requires a thread or message ID";
     } else if (a === "--older-than") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.olderThan = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.olderThan = argv[++i];
       else opts.flagError = "--older-than requires a duration (e.g. 7d, 48h)";
     } else if (a === "--done-older-than") {
-      if (i + 1 < rawArgv.length && !rawArgv[i + 1].startsWith("-")) opts.doneOlderThan = rawArgv[++i];
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.doneOlderThan = argv[++i];
       else opts.flagError = "--done-older-than requires a duration (e.g. 24h, 12h)";
     } else {
       args.push(a);
@@ -1292,6 +1342,16 @@ function sanitizeLaunchId(raw) {
   return VALID_LAUNCH_ID.test(s) ? s : null;
 }
 
+function resolveEffectiveLaunchId(opts, seat, runtime) {
+  if (opts?.launchId) return sanitizeLaunchId(opts.launchId);
+  if (runtime === "claude") return null;
+  const envSeat = String(process.env.AGENT_KIT_SEAT || "").trim();
+  if (envSeat && envSeat === seat) {
+    return sanitizeLaunchId(process.env.AGENT_KIT_LAUNCH_ID);
+  }
+  return null;
+}
+
 async function cmdCheckin(ctx) {
   const { opts, channel, seat, role, runtime, machine, tf, dry } = ctx;
   const me = { role, machine };
@@ -1299,7 +1359,7 @@ async function cmdCheckin(ctx) {
   const profile = profileSlug(seat);
   const text = cardText(seat, "working", "checked in", me);
   const runtimeLabel = runtime && runtime !== "claude" ? runtime : null;
-  const launchId = sanitizeLaunchId(opts.launchId);
+  const launchId = resolveEffectiveLaunchId(opts, seat, runtime);
   const baseLabels = {
     state: "working",
     seat,
@@ -1334,6 +1394,31 @@ async function cmdCheckin(ctx) {
     if (opts.json) emitJson({ ok: false, error: `could not check open threads: ${errMsg(lookup.error)}` });
     else console.log(`board: check-in skipped (could not check open threads: ${errMsg(lookup.error)})`);
     return;
+  }
+  const expectLaunch = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied) {
+    if (!expectLaunch) {
+      if (opts.json) emitJson({ ok: false, error: "invalid --expect-launch value" });
+      else console.log("board: check-in skipped (invalid --expect-launch value)");
+      return;
+    }
+    if (lookup.threads.length > 0) {
+      const currentOwner = lookup.threads[0].message.labels?.launch_id || "";
+      if (currentOwner !== expectLaunch) {
+        if (opts.json) {
+          emitJson({
+            ok: false,
+            skipped: true,
+            error: `open thread owned by another launch (${currentOwner || "claude"})`,
+          });
+        } else {
+          console.log(
+            `board: ${seat} has an open thread owned by another session; skipping conditional check-in`,
+          );
+        }
+        return;
+      }
+    }
   }
   const today = lookup.threads.filter((t) => !startedBeforeToday(t.message));
   const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
@@ -1605,6 +1690,7 @@ async function cmdStatus(ctx) {
   let prevState = known.state || null;
   let remoteMachine = null;
   let remoteRuntime = null;
+  let remoteLaunchId = null;
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
     const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
@@ -1612,12 +1698,14 @@ async function cmdStatus(ctx) {
       prevState = liveMatch.message.labels?.state || null;
       remoteMachine = liveMatch.message.labels?.machine || null;
       remoteRuntime = liveMatch.message.labels?.runtime || null;
+      remoteLaunchId = liveMatch.message.labels?.launch_id || null;
     } else if (lookup.threads.length > 0) {
       const live = lookup.threads[0].message;
       threadId = live.id;
       prevState = live.labels?.state || null;
       remoteMachine = live.labels?.machine || null;
       remoteRuntime = live.labels?.runtime || null;
+      remoteLaunchId = live.labels?.launch_id || null;
       info.machine = machine;
     } else {
       // Cached thread was closed elsewhere; start a fresh open thread.
@@ -1644,6 +1732,7 @@ async function cmdStatus(ctx) {
         prevState = todayCard.labels?.state || null;
         remoteMachine = todayCard.labels?.machine || null;
         remoteRuntime = todayCard.labels?.runtime || null;
+        remoteLaunchId = todayCard.labels?.launch_id || null;
       } else {
         const earlier = lookup.threads.filter((t) => startedBeforeToday(t.message));
         rollScan = await scanEarlierCards(b, earlier, seat);
@@ -1655,6 +1744,12 @@ async function cmdStatus(ctx) {
       }
     }
   }
+
+  const envLaunchId = resolveEffectiveLaunchId(opts, seat, effectiveRuntime);
+  const carriedLaunchId =
+    effectiveRuntime === "claude"
+      ? null
+      : envLaunchId || sanitizeLaunchId(remoteLaunchId) || sanitizeLaunchId(known.launchId);
 
   const liveCard = cardText(seat, state, line, info);
 
@@ -1681,6 +1776,7 @@ async function cmdStatus(ctx) {
       seat,
       machine,
       ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+      ...(carriedLaunchId ? { launch_id: carriedLaunchId } : {}),
     };
     if (isSeatHandoff) {
       labels.handoff_att = uploaded.id;
@@ -1706,6 +1802,7 @@ async function cmdStatus(ctx) {
           machine,
           state,
           ...(runtimeLabel ? { runtime: runtimeLabel } : {}),
+          ...(carriedLaunchId ? { launchId: carriedLaunchId } : {}),
         });
       }
       if (isSeatHandoff && attachBuf) {
@@ -1738,6 +1835,11 @@ async function cmdStatus(ctx) {
     labelSet.runtime = runtimeLabel;
   } else if (effectiveRuntime === "claude" && remoteRuntime) {
     labelUnset.push("runtime");
+  }
+  if (envLaunchId && (!remoteLaunchId || (opts.launchId && remoteLaunchId !== envLaunchId))) {
+    labelSet.launch_id = envLaunchId;
+  } else if (effectiveRuntime === "claude" && remoteLaunchId) {
+    labelUnset.push("launch_id");
   }
 
   let labelOk = true;
@@ -1807,6 +1909,12 @@ async function cmdStatus(ctx) {
 
   const recordedRuntime =
     runtimeLabel || (effectiveRuntime === "claude" ? null : normalizeRuntime(remoteRuntime));
+  const recordedLaunchId =
+    effectiveRuntime === "claude"
+      ? null
+      : labelOk
+        ? sanitizeLaunchId(labelSet.launch_id || remoteLaunchId || carriedLaunchId)
+        : sanitizeLaunchId(remoteLaunchId || known.launchId);
   writeThreadFile(tf, {
     channel: home,
     thread: threadId,
@@ -1815,6 +1923,7 @@ async function cmdStatus(ctx) {
     machine,
     state: labelOk ? state : prevState || known.state || "working",
     ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
+    ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
   });
   console.log(`board: ${state} posted`);
 }
@@ -1870,11 +1979,17 @@ async function cmdCheckout(ctx) {
   const client = b.as(profile);
 
   const expectLaunch = sanitizeLaunchId(opts.expectLaunch);
+  if (opts.expectLaunchSupplied && !expectLaunch) {
+    console.log("board: invalid --expect-launch value; skipping checkout");
+    return;
+  }
   let extraOpen = [];
+  let otherOpenCount = 0;
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
     if (expectLaunch) {
       const owned = lookup.threads.filter((t) => (t.message.labels?.launch_id || "") === expectLaunch);
+      otherOpenCount = lookup.threads.length - owned.length;
       if (owned.length === 0) {
         console.log(
           `board: ${seat} has no open thread owned by launch ${expectLaunch}; skipping checkout`,
@@ -1965,17 +2080,25 @@ async function cmdCheckout(ctx) {
     }
   }
 
-  try {
-    unlinkSync(tf);
-  } catch {
-    // already absent
+  const latestLocal = readThreadFile(tf);
+  const canCleanLocal =
+    !expectLaunch ||
+    (otherOpenCount === 0 && (!latestLocal.launchId || latestLocal.launchId === expectLaunch));
+  if (canCleanLocal) {
+    try {
+      unlinkSync(tf);
+    } catch {
+      // already absent
+    }
+    try {
+      unlinkSync(handoffMetaFile(project, seat));
+    } catch {
+      // already absent
+    }
+    if (!opts.keepHandoff) {
+      archiveLocalHandoff(project, seat);
+    }
   }
-  try {
-    unlinkSync(handoffMetaFile(project, seat));
-  } catch {
-    // already absent
-  }
-  archiveLocalHandoff(project, seat);
   console.log(`board: ${seat} checked out`);
 }
 

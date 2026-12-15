@@ -76,10 +76,19 @@ def has_flag(argv: list[str], flag: str) -> bool:
 
 
 def flag_value(argv: list[str], flag: str) -> str | None:
-    for i, a in enumerate(argv):
+    prefix = f"{flag}="
+    val: str | None = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
         if a == flag and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
+            val = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith(prefix):
+            val = a[len(prefix) :]
+        i += 1
+    return val
 
 
 def parse_wait_seconds(raw: str | None) -> float | None:
