@@ -1212,10 +1212,11 @@ For a **repo-level** install, the command uses the project path instead:
     line and root state label; replies hold history without repeating `state=` labels so
     channel filters stay accurate. Switching between Macs resumes the open thread; a
     new day starts a fresh card, since channels list threads by when they started.
-  - Channels are `<repo>/status`, one per repo, and `general` for the owner's whole
-    setup. News about another project goes to that project's channel (`--channel`).
-    Channels cannot be deleted in `@vercel/board`: never create throwaway or ad-hoc
-    channels; use `agent-kit-test` for smoke tests (deleted messages leave tombstones).
+  - Channels are `<repo>/status`, one per repo, `fleet/machines` for machine and repo
+    registration (`board.py register-machine` / `board.py machines`), and `general` for
+    the owner's whole setup. News about another project goes to that project's channel
+    (`--channel`). Channels cannot be deleted in `@vercel/board`: never create throwaway
+    or ad-hoc channels; use `agent-kit-test` for smoke tests (deleted messages leave tombstones).
   - Nested profile paths (`<repo>/<seat>`, up to 128 chars) are supported on `@vercel/board@0.81.0+`.
     With `vercel board` filters, trailing `/` selects a prefix (`--by <prefix>/`); without it,
     the filter matches an exact profile or channel name. Task leases default to 15m and are

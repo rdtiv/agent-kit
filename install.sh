@@ -136,6 +136,7 @@ for f in "$HOME/.claude/hooks/git-destruction-guard.mjs" \
          "$HOME/.claude/hooks/board-reminder.mjs" \
          "$HOME/.claude/scripts/board.mjs" \
          "$HOME/.claude/scripts/board.py" \
+         "$HOME/.claude/scripts/machine-registry.mjs" \
          "$HOME/.claude/rules/agent-kit-coordination.md" \
          "$HOME/.claude/rules/agent-kit-preferences.md"; do
   [ -f "$f" ] || { echo "install: FAILED — $f missing after copy"; exit 1; }
