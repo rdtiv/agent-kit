@@ -43,6 +43,10 @@ const {
   parseAgeDurationMs,
   isCosSeatName,
   resolveThreadActivityMs,
+  formatAgeCompact,
+  isOwnedSeatThread,
+  parseSweepArgs,
+  extractLatestLifecycleLabelMs,
   evaluateSweepCandidates,
 } = await import(pathToFileURL(BOARD_MJS).href);
 const {
@@ -111,6 +115,9 @@ function createMockBoardServer() {
   let failLabelsOnce = false;
   let forceTruncated = false;
   let simulatePostRace = null;
+  let onBeforeLabel = null;
+  const threadEvents = new Map(); // threadId -> Array<event>
+  let nextEventSeq = 0;
   const DEFAULT_PRINCIPAL = "usr_test";
 
   const parseProfile = (hdr) => {
@@ -298,13 +305,48 @@ function createMockBoardServer() {
       }
       const msg = messages.get(labelMatch[1]);
       if (!msg) return json(404, { error: { code: "message_not_found", message: "not found" } });
+      if (onBeforeLabel) {
+        const hook = onBeforeLabel;
+        onBeforeLabel = null;
+        hook({ msg, body, by: reqBy });
+      }
+      if (body.if && typeof body.if === "object") {
+        for (const [k, expected] of Object.entries(body.if)) {
+          const actual = Object.prototype.hasOwnProperty.call(msg.labels, k) ? msg.labels[k] : null;
+          if (actual !== expected) {
+            return json(409, { error: { code: "label_conflict", message: `label ${k} changed` } });
+          }
+        }
+      }
       for (const [k, v] of Object.entries(body.set || {})) {
         msg.labels[k] = v;
       }
       for (const k of body.unset || []) {
         delete msg.labels[k];
       }
+      const tid = msg.re || msg.id;
+      if (!threadEvents.has(tid)) threadEvents.set(tid, []);
+      threadEvents.get(tid).push({
+        cursor: String(++nextEventSeq),
+        type: "labels.changed",
+        createdAt: nextIso(),
+        payload: {
+          ...(body.set ? { set: { ...body.set } } : {}),
+          ...(body.unset ? { unset: [...body.unset] } : {}),
+        },
+        message: msg,
+      });
       return json(200, { ok: true, labels: msg.labels });
+    }
+
+    // GET /events
+    if (req.method === "GET" && u.pathname === "/events") {
+      const reId = u.searchParams.get("re");
+      const lastN = Number.parseInt(u.searchParams.get("last") || "0", 10);
+      const list = reId ? threadEvents.get(reId) || [] : [];
+      const events = lastN > 0 ? list.slice(-lastN) : list;
+      const cursor = events.length ? events[events.length - 1].cursor : String(nextEventSeq);
+      return json(200, { events, cursor });
     }
 
     // GET /threads
@@ -414,9 +456,11 @@ function createMockBoardServer() {
     calls,
     messages,
     attachments,
+    threadEvents,
     makeBy,
     seedMessage,
     seedAttachment,
+    setOnBeforeLabel(fn) { onBeforeLabel = fn; },
     setFailDownload: (ids) => {
       failDownloadIds = new Set(ids);
     },
@@ -1499,7 +1543,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
   }
 
   // 18b. Pure unit tests & HTTP integration tests for `board.mjs sweep` (runs on all Node versions).
-  check("sweep helpers parse durations, honor latest reply activity, enforce strict boundaries, and protect CoS by default", () => {
+  check("sweep helpers parse durations, validate flags strictly, enforce ownership/label events, and protect CoS by default", () => {
     assert.equal(parseAgeDurationMs("7d"), 7 * 86_400_000);
     assert.equal(parseAgeDurationMs("24h"), 86_400_000);
     assert.equal(parseAgeDurationMs("30m"), 1_800_000);
@@ -1509,9 +1553,54 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     assert.equal(parseAgeDurationMs("7"), null);
     assert.equal(parseAgeDurationMs("bad"), null);
 
+    assert.equal(formatAgeCompact(500), "1s");
+    assert.equal(formatAgeCompact(45_000), "45s");
+    assert.equal(formatAgeCompact(120_000), "2m");
+    assert.equal(formatAgeCompact(7_200_000), "2h");
+    assert.equal(formatAgeCompact(5 * 86_400_000), "5d");
+
     assert.equal(isCosSeatName("cos"), true);
     assert.equal(isCosSeatName("app-cos"), true);
     assert.equal(isCosSeatName("app-ops"), false);
+
+    // Strict sweep CLI parsing: =values, missing values, unknown flags, inapplicable flags, stray positionals.
+    const eqParsed = parseSweepArgs(["sweep", "--older-than=30d", "--channel=foo/status", "--apply", "--dry-run", "--json"]);
+    assert.equal(eqParsed.flagError, null);
+    assert.equal(eqParsed.olderThan, "30d");
+    assert.equal(eqParsed.channel, "foo/status");
+    assert.equal(eqParsed.dry, true);
+    assert.equal(eqParsed.apply, true);
+    assert.equal(eqParsed.json, true);
+
+    const swallowedDry = parseSweepArgs(["sweep", "--seat", "--dry-run", "--apply", "--json"]);
+    assert.match(swallowedDry.flagError || "", /--seat requires a seat name/);
+    assert.equal(swallowedDry.dry, true);
+
+    const typoFlag = parseSweepArgs(["sweep", "--chanel", "other/status", "--json"]);
+    assert.match(typoFlag.flagError || "", /unknown or unsupported flag.*--chanel/);
+
+    const inapplicable = parseSweepArgs(["sweep", "--wait", "10s", "--json"]);
+    assert.match(inapplicable.flagError || "", /unknown or unsupported flag.*--wait/);
+
+    const strayPos = parseSweepArgs(["sweep", "extra-arg", "--json"]);
+    assert.match(strayPos.flagError || "", /unexpected argument.*extra-arg/);
+
+    // Ownership checks fail closed.
+    const me = { principal: "usr_a", actor: "usr_a" };
+    assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_a", profile: "app-dev" } }, me), true);
+    assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_b", profile: "app-dev" } }, me), false);
+    assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_a", profile: "other-seat" } }, me), false);
+    assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" }, by: { principal: "usr_a", profile: null } }, me), false);
+    assert.equal(isOwnedSeatThread({ labels: { seat: "app-dev" } }, me), false);
+
+    // Lifecycle label event extraction ignores non-lifecycle keys (machine/branch) and picks up state/closed.
+    assert.equal(
+      extractLatestLifecycleLabelMs([
+        { type: "labels.changed", createdAt: "2026-12-15T10:00:00.000Z", payload: { set: { state: "working" } } },
+        { type: "labels.changed", createdAt: "2026-12-15T11:30:00.000Z", payload: { set: { machine: "box2" } } },
+      ]),
+      Date.parse("2026-12-15T10:00:00.000Z"),
+    );
 
     const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
     const isoAgo = (ms) => new Date(nowMs - ms).toISOString();
@@ -1557,46 +1646,108 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
     await runBoard(mkHome, ["checkin", "--seat", "mk-old", "--channel", sweepChan, "--role", "dev"]);
     await runBoard(mkHome, ["checkin", "--seat", "mk-done", "--channel", sweepChan, "--role", "dev"]);
     await runBoard(mkHome, ["status", "done", "shipped PR", "--seat", "mk-done", "--channel", sweepChan, "--role", "dev"]);
+    await runBoard(mkHome, ["checkin", "--seat", "mk-reopen", "--channel", sweepChan, "--role", "dev"]);
+    await runBoard(mkHome, ["checkin", "--seat", "mk-race", "--channel", sweepChan, "--role", "dev"]);
     await runBoard(mkHome, ["checkin", "--seat", "mk-fresh", "--channel", sweepChan, "--role", "dev"]);
 
-    // Backdate mk-cos (10d), mk-old (9d), and mk-done (30h) directly in mock store; keep mk-fresh fresh.
+    // Seed a foreign-principal stale seat thread that sweep must NEVER touch.
+    const foreignMsg = mock.seedMessage({
+      channel: sweepChan,
+      text: "[mk-foreign] (dev, other-box) working — foreign seat",
+      labels: { seat: "mk-foreign", state: "working", machine: "other-box" },
+      by: mock.makeBy("mk-foreign", "usr_foreign"),
+    });
+    foreignMsg.createdAt = new Date(Date.now() - 14 * 86_400_000).toISOString();
+
+    // Backdate mk-cos (10d), mk-old (9d), mk-done (30h), mk-reopen (10d), and mk-race (9d).
     const backdate = (seatName, agoMs) => {
       const iso = new Date(Date.now() - agoMs).toISOString();
       for (const m of mock.messages.values()) {
         if (m.channel === sweepChan && (m.labels?.seat === seatName || m.text?.startsWith(`[${seatName}]`))) {
           m.createdAt = iso;
           if (m.editedAt) m.editedAt = iso;
+          const evs = mock.threadEvents.get(m.id);
+          if (evs) {
+            for (const ev of evs) ev.createdAt = iso;
+          }
         }
       }
     };
     backdate("mk-cos", 10 * 86_400_000);
     backdate("mk-old", 9 * 86_400_000);
     backdate("mk-done", 30 * 3_600_000);
+    backdate("mk-reopen", 10 * 86_400_000);
+    backdate("mk-race", 9 * 86_400_000);
 
+    // Record a recent label-only reopen event on mk-reopen (editedAt stays null, root stays 10d old).
+    const reopenMsg = [...mock.messages.values()].find((m) => m.channel === sweepChan && m.labels?.seat === "mk-reopen");
+    mock.threadEvents.set(reopenMsg.id, [
+      {
+        cursor: "9990",
+        type: "labels.changed",
+        createdAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        payload: { set: { state: "working" }, unset: ["closed"] },
+        message: reopenMsg,
+      },
+    ]);
+
+    // Strict flag validation: bad duration, missing value, --seat --dry-run --apply, typo flag, =value syntax.
     const badFlag = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--older-than", "0d", "--json"]));
     const missingVal = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--done-older-than", "--apply", "--json"]));
+    const swallowedDryRun = JSON.parse(
+      await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--seat", "--dry-run", "--apply", "--json"]),
+    );
+    const typoChan = JSON.parse(await runBoard(mkHome, ["sweep", "--chanel", sweepChan, "--json"]));
+    const eqDry = JSON.parse(
+      await runBoard(mkHome, ["sweep", `--channel=${sweepChan}`, "--older-than=30d", "--apply", "--dry-run", "--json"]),
+    );
     const dryClamp = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--older-than", "12h", "--apply", "--dry-run", "--json"]));
+
+    // Preview skips foreign, keeps fresh + label-reopened, protects CoS, lists mk-old, mk-done, mk-race.
     const preview = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--json"]));
     const previewText = await runBoard(mkHome, ["sweep", "--channel", sweepChan]);
+
+    // Inject a concurrent state change right before mk-race's atomic label write to verify 409 label_conflict skip.
+    const raceMsg = [...mock.messages.values()].find((m) => m.channel === sweepChan && m.labels?.seat === "mk-race");
+    mock.setOnBeforeLabel(({ msg }) => {
+      if (msg.id === raceMsg.id) {
+        msg.labels.state = "blocked";
+      } else {
+        // Re-arm until mk-race is hit.
+        mock.setOnBeforeLabel(({ msg: m2 }) => {
+          if (m2.id === raceMsg.id) m2.labels.state = "blocked";
+        });
+      }
+    });
+
     const applied = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--apply", "--json"]));
     const afterApply = JSON.parse(await runBoard(mkHome, ["read", "--channel", sweepChan, "--limit", "20", "--json"]));
     const appliedCos = JSON.parse(await runBoard(mkHome, ["sweep", "--channel", sweepChan, "--include-cos", "--apply", "--json"]));
     const afterCos = JSON.parse(await runBoard(mkHome, ["read", "--channel", sweepChan, "--limit", "20", "--json"]));
 
-    check("sweep preview, --apply, CoS protection, --include-cos, --dry-run, and flag validation work end to end", () => {
+    check("sweep enforces strict flags, principal ownership, label-reopen protection, atomic preconditions, and CoS guard", () => {
       assert.match(badFlag.error || "", /invalid --older-than/);
       assert.match(missingVal.error || "", /--done-older-than requires a duration/);
+      assert.match(swallowedDryRun.error || "", /--seat requires a seat name/);
+      assert.match(typoChan.error || "", /unknown or unsupported flag.*--chanel/);
+      assert.equal(eqDry.mode, "dry-run");
+      assert.equal(eqDry.olderThan, "30d");
+      assert.equal(eqDry.channel, sweepChan);
       assert.equal(dryClamp.mode, "dry-run");
       assert.equal(dryClamp.doneOlderThan, "12h", "omitted --done-older-than should clamp to smaller --older-than");
 
       assert.equal(preview.mode, "preview");
-      assert.deepEqual(preview.candidates.map((c) => c.seat), ["mk-old", "mk-done"]);
+      assert.deepEqual(preview.candidates.map((c) => c.seat).sort(), ["mk-done", "mk-old", "mk-race"]);
       assert.deepEqual(preview.protectedCos.map((c) => c.seat), ["mk-cos"]);
-      assert.equal(preview.keptCount, 1);
-      assert.match(previewText, /Run again with --apply to close 2 inactive seat thread/);
+      assert.deepEqual(preview.skippedForeign.map((c) => c.seat), ["mk-foreign"]);
+      assert.equal(preview.keptCount, 2, "mk-fresh and label-reopened mk-reopen must both be kept");
+      assert.match(previewText, /Run again with --apply to close 3 inactive seat thread/);
 
       assert.equal(applied.mode, "apply");
-      assert.deepEqual(applied.closed.map((c) => c.seat), ["mk-old", "mk-done"]);
+      assert.deepEqual(applied.closed.map((c) => c.seat).sort(), ["mk-done", "mk-old"]);
+      assert.deepEqual(applied.skippedDrifted.map((c) => c.seat), ["mk-race"]);
+      assert.equal(applied.skippedDrifted[0].driftReason, "label_conflict");
+      assert.deepEqual(applied.skippedForeign.map((c) => c.seat), ["mk-foreign"]);
       assert.equal(applied.failed.length, 0);
       assert.deepEqual(applied.protectedCos.map((c) => c.seat), ["mk-cos"]);
 
@@ -1606,15 +1757,23 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
       assert.match(bySeat["mk-old"].last?.text || "", /\[ops\] swept inactive seat mk-old/);
       assert.equal(bySeat["mk-done"].message.labels.state, "off");
       assert.equal(bySeat["mk-done"].message.labels.closed, "true");
+      assert.equal(bySeat["mk-race"].message.labels.state, "blocked", "conflicted card must not be overwritten");
+      assert.notEqual(bySeat["mk-race"].message.labels.closed, "true");
+      assert.equal(bySeat["mk-reopen"].message.labels.state, "working", "label-reopened card must stay open");
+      assert.equal(bySeat["mk-foreign"].message.labels.state, "working", "foreign-principal card must never be touched");
+      assert.notEqual(bySeat["mk-foreign"].message.labels.closed, "true");
       assert.equal(bySeat["mk-cos"].message.labels.state, "working");
       assert.notEqual(bySeat["mk-cos"].message.labels.closed, "true");
       assert.equal(bySeat["mk-fresh"].message.labels.state, "working");
 
-      assert.deepEqual(appliedCos.closed.map((c) => c.seat), ["mk-cos"]);
+      // Second sweep with --include-cos closes mk-cos (mk-race is also eligible now that hook cleared) while keeping fresh/reopen/foreign.
+      assert.ok(appliedCos.closed.map((c) => c.seat).includes("mk-cos"));
       const bySeatCos = Object.fromEntries(afterCos.threads.map((t) => [t.message.labels.seat, t]));
       assert.equal(bySeatCos["mk-cos"].message.labels.state, "off");
       assert.equal(bySeatCos["mk-cos"].message.labels.closed, "true");
       assert.equal(bySeatCos["mk-fresh"].message.labels.state, "working");
+      assert.equal(bySeatCos["mk-reopen"].message.labels.state, "working");
+      assert.equal(bySeatCos["mk-foreign"].message.labels.state, "working");
     });
   }
 
@@ -1793,57 +1952,87 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.match(waitResult.event?.item?.last?.text || "", /second review ready/);
       });
 
-      // 22. End-to-end sweep (preview, --apply, CoS protection, --include-cos, --dry-run, invalid flags) on real SQLite server.
+      // 22. End-to-end sweep (preview, --apply, CoS protection, --include-cos, label-reopen protection,
+      //     strict flag rejection) on real SQLite server with a deterministic frozen clock (zero wall-clock flakiness).
       const sweepChan = "sweep-app/status";
       await runBoard(sqlHomeA, ["checkin", "--seat", "sw-cos", "--channel", sweepChan, "--role", "cos"], { BOARD_URL: localUrl });
       await runBoard(sqlHomeA, ["checkin", "--seat", "sw-old", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
       await runBoard(sqlHomeA, ["checkin", "--seat", "sw-done", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
       await runBoard(sqlHomeA, ["status", "done", "wrapped up PR", "--seat", "sw-done", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
-      // Wait 1.2s so sw-cos, sw-old, and sw-done age past 1s, then check in a fresh active seat.
-      await new Promise((r) => setTimeout(r, 1200));
-      await runBoard(sqlHomeB, ["checkin", "--seat", "sw-fresh", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
+      await runBoard(sqlHomeA, ["checkin", "--seat", "sw-reopen", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
 
-      // Invalid flags fail gracefully without mutating.
+      // Ensure strict timestamp separation around cutoffMs so frozenNow = cutoffMs + 24h
+      // makes pre-cutoff threads strictly > 24h old and post-cutoff threads/events strictly < 24h old.
+      await new Promise((r) => setTimeout(r, 40));
+      const cutoffMs = Date.now();
+      await new Promise((r) => setTimeout(r, 40));
+
+      await runBoard(sqlHomeB, ["checkin", "--seat", "sw-fresh", "--channel", sweepChan, "--role", "dev"], { BOARD_URL: localUrl });
+      // Relabel sw-reopen (state-only, editedAt remains null) AFTER cutoffMs to verify label-event freshness on real SQLite.
+      const reopenRead = JSON.parse(
+        await runBoard(sqlHomeA, ["read", "--channel", sweepChan, "--limit", "20", "--json"], { BOARD_URL: localUrl }),
+      );
+      const reopenRootId = reopenRead.threads.find((t) => t.message?.labels?.seat === "sw-reopen")?.message?.id;
+      assert.ok(reopenRootId, "expected sw-reopen root thread on real SQLite server");
+      const sqlClient = sdkBoard({ url: localUrl });
+      await sqlClient.label(reopenRootId, { set: { state: "blocked" } });
+
+      const frozenNow = cutoffMs + 86_400_000;
+      const frozenEnv = {
+        BOARD_URL: localUrl,
+        NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(`Date.now=()=>${frozenNow};`)}`,
+      };
+
+      // Invalid / dangerous flags fail gracefully without mutating.
       const badSweep = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "0d", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "0d", "--json"], frozenEnv),
       );
       const missingFlagVal = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "--apply", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "--apply", "--json"], frozenEnv),
       );
-      // --dry-run overrides --apply and makes zero writes.
+      const swallowedDrySql = JSON.parse(
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--seat", "--dry-run", "--apply", "--json"], frozenEnv),
+      );
+      const typoFlagSql = JSON.parse(
+        await runBoard(sqlHomeA, ["sweep", "--chanel", sweepChan, "--json"], frozenEnv),
+      );
+      // --dry-run overrides --apply and =value syntax parses cleanly.
       const dryOverride = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "1s", "--apply", "--dry-run", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", `--channel=${sweepChan}`, "--older-than=30d", "--apply", "--dry-run", "--json"], frozenEnv),
       );
-      // Default preview (no --apply) lists sw-old and sw-done, protects sw-cos, keeps sw-fresh, and makes zero writes.
+      // Default preview (no --apply) lists sw-old and sw-done, protects sw-cos, keeps sw-fresh and sw-reopen.
       const previewOut = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "1s", "--done-older-than", "1s", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "24h", "--done-older-than", "24h", "--json"], frozenEnv),
       );
-      // Apply closes sw-old and sw-done while protecting sw-cos and keeping sw-fresh.
+      // Apply closes sw-old and sw-done while protecting sw-cos and keeping sw-fresh + sw-reopen.
       const applyOut = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "1s", "--done-older-than", "1s", "--apply", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "24h", "--done-older-than", "24h", "--apply", "--json"], frozenEnv),
       );
       // Verify labels & audit reply persisted on the real SQLite Board.
       const afterApplyRead = JSON.parse(
         await runBoard(sqlHomeA, ["read", "--channel", sweepChan, "--limit", "20", "--json"], { BOARD_URL: localUrl }),
       );
-      // Second sweep with --include-cos --apply now closes sw-cos, leaving only sw-fresh open.
+      // Second sweep with --include-cos --apply now closes sw-cos, leaving sw-fresh and sw-reopen open.
       const applyCosOut = JSON.parse(
-        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "1s", "--include-cos", "--apply", "--json"], { BOARD_URL: localUrl }),
+        await runBoard(sqlHomeA, ["sweep", "--channel", sweepChan, "--older-than", "24h", "--done-older-than", "24h", "--include-cos", "--apply", "--json"], frozenEnv),
       );
       const afterCosRead = JSON.parse(
         await runBoard(sqlHomeA, ["read", "--channel", sweepChan, "--limit", "20", "--json"], { BOARD_URL: localUrl }),
       );
 
-      check("sweep previews, applies state=off+closed=true with audit reply, protects CoS, and honors --include-cos on real SQLite server", () => {
+      check("sweep previews, applies state=off+closed=true with audit reply, protects CoS and label-reopened cards on real SQLite server", () => {
         assert.match(badSweep.error || "", /invalid --older-than/);
         assert.match(missingFlagVal.error || "", /--older-than requires a duration/);
+        assert.match(swallowedDrySql.error || "", /--seat requires a seat name/);
+        assert.match(typoFlagSql.error || "", /unknown or unsupported flag.*--chanel/);
         assert.equal(dryOverride.mode, "dry-run");
+        assert.equal(dryOverride.olderThan, "30d");
         assert.equal(dryOverride.applyRequested, true);
 
         assert.equal(previewOut.mode, "preview");
         assert.deepEqual(previewOut.candidates.map((c) => c.seat).sort(), ["sw-done", "sw-old"]);
         assert.deepEqual(previewOut.protectedCos.map((c) => c.seat), ["sw-cos"]);
-        assert.equal(previewOut.keptCount, 1);
+        assert.equal(previewOut.keptCount, 2, "sw-fresh and label-reopened sw-reopen must stay active");
 
         assert.equal(applyOut.mode, "apply");
         assert.deepEqual(applyOut.closed.map((c) => c.seat).sort(), ["sw-done", "sw-old"]);
@@ -1861,6 +2050,8 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(bySeatAfterApply["sw-cos"].message.labels.state, "working");
         assert.notEqual(bySeatAfterApply["sw-cos"].message.labels.closed, "true");
         assert.equal(bySeatAfterApply["sw-fresh"].message.labels.state, "working");
+        assert.equal(bySeatAfterApply["sw-reopen"].message.labels.state, "blocked");
+        assert.notEqual(bySeatAfterApply["sw-reopen"].message.labels.closed, "true");
 
         assert.deepEqual(applyCosOut.closed.map((c) => c.seat), ["sw-cos"]);
         const bySeatAfterCos = Object.fromEntries(
@@ -1869,6 +2060,7 @@ process.stdout.write("HTTP 200 OK\\ncontent-type: application/json\\n\\n" + JSON
         assert.equal(bySeatAfterCos["sw-cos"].message.labels.state, "off");
         assert.equal(bySeatAfterCos["sw-cos"].message.labels.closed, "true");
         assert.equal(bySeatAfterCos["sw-fresh"].message.labels.state, "working");
+        assert.equal(bySeatAfterCos["sw-reopen"].message.labels.state, "blocked");
       });
     } finally {
       await new Promise((r) => localHttp.close(r));

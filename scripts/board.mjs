@@ -301,13 +301,134 @@ export function resolveThreadActivityMs(thread) {
   );
 }
 
-function formatAgeCompact(ms) {
+export function formatAgeCompact(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "unknown";
+  if (ms < 60_000) return `${Math.max(1, Math.floor(ms / 1000))}s`;
   const mins = Math.floor(ms / 60_000);
-  if (mins < 60) return `${Math.max(1, mins)}m`;
+  if (mins < 60) return `${mins}m`;
   const hrs = Math.floor(mins / 60);
   if (hrs < 48) return `${hrs}h`;
   return `${Math.floor(hrs / 24)}d`;
+}
+
+export function isOwnedSeatThread(root, me) {
+  const by = root?.by;
+  if (!by || typeof by !== "object") return false;
+  if (!me?.principal || !by.principal || by.principal !== me.principal) return false;
+  const seat = String(root?.labels?.seat || "").trim();
+  if (!seat) return false;
+  return by.profile === profileSlug(seat);
+}
+
+export function parseSweepArgs(rawArgv) {
+  const opts = {
+    dry: false,
+    json: false,
+    apply: false,
+    includeCos: false,
+    channel: null,
+    project: null,
+    role: null,
+    seat: null,
+    olderThan: null,
+    doneOlderThan: null,
+    flagError: null,
+  };
+  const BOOL_FLAGS = new Set(["--dry-run", "--json", "--apply", "--include-cos"]);
+  const VALUE_FLAGS = {
+    "--channel": { key: "channel", desc: "a channel name (e.g. my-app/status)" },
+    "--project": { key: "project", desc: "a project name" },
+    "--role": { key: "role", desc: "a role name" },
+    "--seat": { key: "seat", desc: "a seat name" },
+    "--older-than": { key: "olderThan", desc: "a duration (e.g. 7d, 48h)" },
+    "--done-older-than": { key: "doneOlderThan", desc: "a duration (e.g. 24h, 12h)" },
+  };
+  // Scan defensively for --json / --dry-run first so error formatting honors --json
+  // even when an earlier flag fails validation.
+  for (const tok of rawArgv) {
+    if (tok === "--json") opts.json = true;
+    else if (tok === "--dry-run") opts.dry = true;
+  }
+
+  let sawSub = false;
+  for (let i = 0; i < rawArgv.length; i++) {
+    const tok = rawArgv[i];
+    if (!sawSub && tok === "sweep") {
+      sawSub = true;
+      continue;
+    }
+    if (BOOL_FLAGS.has(tok)) {
+      if (tok === "--dry-run") opts.dry = true;
+      else if (tok === "--json") opts.json = true;
+      else if (tok === "--apply") opts.apply = true;
+      else if (tok === "--include-cos") opts.includeCos = true;
+      continue;
+    }
+    const eq = tok.indexOf("=");
+    if (tok.startsWith("--") && eq > 2) {
+      const flag = tok.slice(0, eq);
+      const val = tok.slice(eq + 1);
+      if (BOOL_FLAGS.has(flag)) {
+        opts.flagError ||= `${flag} does not take a value`;
+        continue;
+      }
+      const spec = VALUE_FLAGS[flag];
+      if (!spec) {
+        opts.flagError ||= `unknown or unsupported flag for sweep: ${flag}`;
+        continue;
+      }
+      if (!val || val.startsWith("-")) {
+        opts.flagError ||= `${flag} requires ${spec.desc}`;
+        continue;
+      }
+      opts[spec.key] = val;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(VALUE_FLAGS, tok)) {
+      const spec = VALUE_FLAGS[tok];
+      const next = i + 1 < rawArgv.length ? rawArgv[i + 1] : null;
+      if (!next || next.startsWith("-")) {
+        opts.flagError ||= `${tok} requires ${spec.desc}`;
+        continue;
+      }
+      opts[spec.key] = next;
+      i++;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      opts.flagError ||= `unknown or unsupported flag for sweep: ${tok}`;
+      continue;
+    }
+    opts.flagError ||= `unexpected argument for sweep: ${tok}`;
+  }
+  return opts;
+}
+
+const LIFECYCLE_LABEL_KEYS = new Set(["state", "closed"]);
+
+export function extractLatestLifecycleLabelMs(events) {
+  let best = 0;
+  for (const ev of Array.isArray(events) ? events : []) {
+    if (ev?.type !== "labels.changed") continue;
+    const setKeys = ev?.payload?.set && typeof ev.payload.set === "object" ? Object.keys(ev.payload.set) : [];
+    const unsetKeys = Array.isArray(ev?.payload?.unset) ? ev.payload.unset : [];
+    const touched = [...setKeys, ...unsetKeys].some((k) => LIFECYCLE_LABEL_KEYS.has(k));
+    if (!touched) continue;
+    const ms = parseIsoMs(ev.createdAt);
+    if (ms > best) best = ms;
+  }
+  return best;
+}
+
+async function resolveLatestLifecycleLabelMs(b, threadId) {
+  if (typeof b?.poll !== "function") return 0;
+  try {
+    const page = await b.poll({ re: threadId, last: 50 });
+    return extractLatestLifecycleLabelMs(page?.events);
+  } catch {
+    // Hosted Vercel Board may answer 501 not_supported for `last`; fall back cleanly.
+    return 0;
+  }
 }
 
 export function evaluateSweepCandidates(
@@ -664,14 +785,14 @@ export function buildHostedBoardOptions({ rawUrl = "", boardScope = "", boardNam
   return { opts, vercelUrl };
 }
 
-async function openBoard() {
+async function openBoard(callOpts = null) {
   const sdk = await loadBoardSdk();
   if (!sdk?.board) {
     const localManifest = join(SCRIPT_DIR, "board-runtime", "package.json");
     const hint = existsSync(localManifest)
       ? `run ./install.sh or npm ci --omit=dev --prefix ${join(SCRIPT_DIR, "board-runtime")}`
       : "run ./install.sh to install ~/.claude/lib/board";
-    console.log(`board: @vercel/board SDK is not installed (${hint})`);
+    logWarn(callOpts, `board: @vercel/board SDK is not installed (${hint})`);
     return null;
   }
 
@@ -761,9 +882,11 @@ function isOpenSeatThread(t, seat) {
   const root = t?.message;
   if (!root?.id || root.deleted) return false;
   const labels = root.labels || {};
-  const seatLabel = String(labels.seat || "").trim();
-  if (!seatLabel) return false;
-  if (seat && seatLabel !== seat) return false;
+  if (seat) {
+    if (labels.seat !== seat) return false;
+  } else if (!String(labels.seat || "").trim()) {
+    return false;
+  }
   const closed = String(labels.closed || "").trim().toLowerCase();
   const state = String(labels.state || "").trim().toLowerCase();
   return closed !== "true" && state !== "off" && state !== "closed";
@@ -2082,10 +2205,21 @@ async function cmdSweep(ctx) {
     return;
   }
 
-  const b = await openBoard();
-  if (!b) return;
+  const b = await openBoard(opts);
+  if (!b) {
+    if (opts.json) {
+      fail("@vercel/board SDK is not installed (run ./install.sh to install ~/.claude/lib/board)");
+    }
+    return;
+  }
 
   try {
+    const me = await b.me();
+    if (!me?.principal) {
+      fail(`could not determine Board principal for ${channel}; refusing to sweep`);
+      return;
+    }
+
     const { matched, truncated } = await scanChannelUnfiltered(
       b,
       channel,
@@ -2093,11 +2227,63 @@ async function cmdSweep(ctx) {
       { maxPages: 20 },
     );
 
-    const { candidates, protectedCos, kept, skippedUnknownAge } = evaluateSweepCandidates(matched, {
+    const ownedThreads = [];
+    const skippedForeign = [];
+    for (const t of matched) {
+      const root = t?.message;
+      if (isOwnedSeatThread(root, me)) {
+        ownedThreads.push(t);
+      } else {
+        const labels = root?.labels || {};
+        skippedForeign.push({
+          id: root?.id || "",
+          seat: String(labels.seat || "").trim(),
+          state: String(labels.state || "working").trim().toLowerCase(),
+          principal: root?.by?.principal || null,
+          profile: root?.by?.profile || null,
+        });
+      }
+    }
+
+    const nowMs = Date.now();
+    const initial = evaluateSweepCandidates(ownedThreads, {
       olderThanMs,
       doneOlderThanMs,
       includeCos: Boolean(opts.includeCos),
+      nowMs,
     });
+    const kept = [...initial.kept];
+    const skippedUnknownAge = [...initial.skippedUnknownAge];
+
+    // Re-check candidate and protected-CoS threads against recent lifecycle label events
+    // (state/closed changes do not bump message.editedAt).
+    const refineWithLabelEvents = async (entries) => {
+      const remaining = [];
+      for (const entry of entries) {
+        const labelMs = await resolveLatestLifecycleLabelMs(b, entry.id);
+        if (labelMs > entry.activityMs) {
+          const ageMs = nowMs - labelMs;
+          const updated = {
+            ...entry,
+            activityMs: labelMs,
+            activityAt: new Date(labelMs).toISOString(),
+            ageMs,
+            age: formatAgeCompact(ageMs),
+          };
+          if (ageMs <= entry.thresholdMs) {
+            kept.push(updated);
+            continue;
+          }
+          remaining.push(updated);
+        } else {
+          remaining.push(entry);
+        }
+      }
+      return remaining;
+    };
+
+    const candidates = await refineWithLabelEvents(initial.candidates);
+    const protectedCos = await refineWithLabelEvents(initial.protectedCos);
 
     if (!opts.apply) {
       if (opts.json) {
@@ -2114,6 +2300,7 @@ async function cmdSweep(ctx) {
               candidates,
               protectedCos,
               keptCount: kept.length,
+              skippedForeign,
               skippedUnknownAge,
             },
             null,
@@ -2128,7 +2315,10 @@ async function cmdSweep(ctx) {
         if (protectedCos.length) {
           extra.push(`${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`);
         }
-        if (truncated) extra.push("scan truncated at page cap");
+        if (skippedForeign.length) {
+          extra.push(`${skippedForeign.length} foreign/unowned skipped`);
+        }
+        if (truncated) extra.push("scan stopped at 20-page limit");
         const suffix = extra.length ? `; ${extra.join("; ")}` : "";
         console.log(
           `board: sweep ${channel} (preview) — 0 inactive seat threads to close (${kept.length} active${suffix})`,
@@ -2148,8 +2338,15 @@ async function cmdSweep(ctx) {
           `  protected CoS (pass --include-cos to include): ${protectedCos.map((c) => `${c.seat} (${c.state}, idle ${c.age})`).join(", ")}`,
         );
       }
+      if (skippedForeign.length) {
+        console.log(
+          `  skipped foreign/unowned (${skippedForeign.length}): ${skippedForeign.map((c) => c.seat).join(", ")}`,
+        );
+      }
       if (truncated) {
-        console.log("  note: channel scan stopped at the 20-page limit; older threads may remain.");
+        console.log(
+          "  note: channel scan stopped at the 20-page limit; older threads beyond the scanned window were not inspected.",
+        );
       }
       console.log(`Run again with --apply to close ${candidates.length} inactive seat thread(s).`);
       return;
@@ -2158,20 +2355,75 @@ async function cmdSweep(ctx) {
     const actorName = opts.seat ? profileSlug(opts.seat) : "ops";
     const actorClient = b.as(actorName);
     const closed = [];
+    const skippedDrifted = [];
     const failed = [];
 
     for (const c of candidates) {
       try {
-        await b.label(c.id, { set: { state: "off", closed: "true" } });
+        // Re-read the current thread immediately before mutating so concurrent check-ins,
+        // replies, or label-only reopens are never overwritten.
+        const fresh = await b.thread(c.id, { limit: 1 });
+        const freshRoot = fresh?.message;
+        const freshLast =
+          Array.isArray(fresh?.replies) && fresh.replies.length
+            ? fresh.replies[fresh.replies.length - 1]
+            : null;
+        const freshThread = { message: freshRoot, last: freshLast };
+        if (!isOpenSeatThread(freshThread) || !isOwnedSeatThread(freshRoot, me)) {
+          skippedDrifted.push({ ...c, driftReason: "changed_or_closed" });
+          continue;
+        }
+        const freshSeat = String(freshRoot.labels?.seat || "").trim();
+        const freshState = String(freshRoot.labels?.state || "working").trim().toLowerCase();
+        if (!opts.includeCos && isCosSeatName(freshSeat)) {
+          skippedDrifted.push({ ...c, driftReason: "protected_cos" });
+          continue;
+        }
+        const freshThresholdMs = freshState === "done" ? doneOlderThanMs : olderThanMs;
+        const freshLabelMs = await resolveLatestLifecycleLabelMs(b, c.id);
+        const freshActivityMs = Math.max(resolveThreadActivityMs(freshThread), freshLabelMs);
+        const freshAgeMs = Date.now() - freshActivityMs;
+        if (freshActivityMs <= 0 || freshAgeMs <= freshThresholdMs) {
+          skippedDrifted.push({ ...c, driftReason: "became_active" });
+          continue;
+        }
+
+        const freshLabels = freshRoot.labels || {};
+        const precondition = {
+          seat: freshLabels.seat ?? null,
+          state: freshLabels.state ?? null,
+          closed: freshLabels.closed ?? null,
+        };
+        try {
+          await b.label(c.id, { if: precondition, set: { state: "off", closed: "true" } });
+        } catch (lErr) {
+          const code = lErr?.code || "";
+          const status = lErr?.status;
+          if (status === 409 || code === "label_conflict" || /label_conflict|409/i.test(errMsg(lErr))) {
+            skippedDrifted.push({ ...c, driftReason: "label_conflict" });
+            continue;
+          }
+          throw lErr;
+        }
+
+        const appliedEntry = {
+          ...c,
+          seat: freshSeat,
+          state: freshState,
+          activityMs: freshActivityMs,
+          activityAt: new Date(freshActivityMs).toISOString(),
+          ageMs: freshAgeMs,
+          age: formatAgeCompact(freshAgeMs),
+        };
         let replyWarning = null;
         try {
           await actorClient.reply(c.id, {
-            text: `[${actorName}] swept inactive seat ${c.seat} (${c.state}, idle ${c.age}) · marked state=off, closed=true`,
+            text: `[${actorName}] swept inactive seat ${appliedEntry.seat} (${appliedEntry.state}, idle ${appliedEntry.age}) · marked state=off, closed=true`,
           });
         } catch (rErr) {
           replyWarning = errMsg(rErr);
         }
-        closed.push(replyWarning ? { ...c, replyWarning } : c);
+        closed.push(replyWarning ? { ...appliedEntry, replyWarning } : appliedEntry);
       } catch (err) {
         failed.push({ ...c, error: errMsg(err) });
       }
@@ -2189,9 +2441,11 @@ async function cmdSweep(ctx) {
             truncated,
             scannedOpen: matched.length,
             closed,
+            skippedDrifted,
             failed,
             protectedCos,
             keptCount: kept.length,
+            skippedForeign,
             skippedUnknownAge,
           },
           null,
@@ -2202,19 +2456,33 @@ async function cmdSweep(ctx) {
     }
 
     if (!closed.length && !failed.length) {
-      const cosNote = protectedCos.length
-        ? `; ${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`
-        : "";
-      console.log(`board: sweep ${channel} — nothing to close (${kept.length} active${cosNote})`);
+      const extra = [];
+      if (protectedCos.length) {
+        extra.push(`${protectedCos.length} protected CoS (${protectedCos.map((c) => c.seat).join(", ")})`);
+      }
+      if (skippedDrifted.length) {
+        extra.push(`${skippedDrifted.length} skipped after drift`);
+      }
+      if (skippedForeign.length) {
+        extra.push(`${skippedForeign.length} foreign/unowned skipped`);
+      }
+      if (truncated) {
+        extra.push("scan stopped at 20-page limit; older threads beyond the scanned window were not inspected");
+      }
+      const suffix = extra.length ? `; ${extra.join("; ")}` : "";
+      console.log(`board: sweep ${channel} — nothing to close (${kept.length} active${suffix})`);
       return;
     }
 
     console.log(
-      `board: sweep ${channel} — closed ${closed.length} thread(s)${failed.length ? `, ${failed.length} failed` : ""} (${kept.length} active remaining):`,
+      `board: sweep ${channel} — closed ${closed.length} thread(s)${skippedDrifted.length ? `, ${skippedDrifted.length} skipped after drift` : ""}${failed.length ? `, ${failed.length} failed` : ""} (${kept.length} active remaining):`,
     );
     for (const c of closed) {
       const warn = c.replyWarning ? ` (audit reply failed: ${c.replyWarning})` : "";
       console.log(`  [closed] ${c.seat} (${c.state}, idle ${c.age}) · ${c.id}${warn}`);
+    }
+    for (const s of skippedDrifted) {
+      console.log(`  [skipped] ${s.seat} · ${s.id} (${s.driftReason})`);
     }
     for (const f of failed) {
       console.log(`  [failed] ${f.seat} · ${f.id}: ${f.error}`);
@@ -2224,8 +2492,15 @@ async function cmdSweep(ctx) {
         `  protected CoS (pass --include-cos to include): ${protectedCos.map((c) => `${c.seat} (${c.state}, idle ${c.age})`).join(", ")}`,
       );
     }
+    if (skippedForeign.length) {
+      console.log(
+        `  skipped foreign/unowned (${skippedForeign.length}): ${skippedForeign.map((c) => c.seat).join(", ")}`,
+      );
+    }
     if (truncated) {
-      console.log("  note: channel scan stopped at the 20-page limit; re-run to sweep older pages.");
+      console.log(
+        "  note: channel scan stopped at the 20-page limit; older threads beyond the scanned window were not inspected.",
+      );
     }
   } catch (err) {
     fail(`could not sweep ${channel}: ${errMsg(err)}`);
@@ -2569,6 +2844,26 @@ export async function main(rawArgv = process.argv.slice(2)) {
     return;
   }
 
+  if (sub === "sweep") {
+    const sweepOpts = parseSweepArgs(rawArgv);
+    const sweepProject = sweepOpts.project || projectNameFromCwd(process.cwd());
+    const sweepChannel =
+      normalizeChannel(sweepOpts.channel) || `${channelSlug(sweepProject)}/status`;
+    if (
+      !sweepOpts.flagError &&
+      !process.env.BOARD_URL?.trim() &&
+      !process.env.BOARD_SCOPE?.trim() &&
+      !sweepOpts.dry
+    ) {
+      logWarn(
+        sweepOpts,
+        "board: neither BOARD_URL nor BOARD_SCOPE is set; if the login has several teams, the post may be refused.",
+      );
+    }
+    await cmdSweep({ channel: sweepChannel, opts: sweepOpts, dry: sweepOpts.dry });
+    return;
+  }
+
   const project = opts.project || projectNameFromCwd(process.cwd());
   const explicit = normalizeChannel(opts.channel);
   const defaultChannel =
@@ -2591,10 +2886,6 @@ export async function main(rawArgv = process.argv.slice(2)) {
 
   if (sub === "read") {
     await cmdRead({ channel, opts, dry: opts.dry });
-    return;
-  }
-  if (sub === "sweep") {
-    await cmdSweep({ channel, opts, dry: opts.dry });
     return;
   }
   if (sub === "register-machine") {
@@ -2659,7 +2950,12 @@ const isMain =
 
 if (isMain) {
   main().catch((err) => {
-    console.log(`board: unexpected error: ${errMsg(err)}`);
+    const detail = errMsg(err);
+    if (process.argv.slice(2).includes("--json")) {
+      console.log(JSON.stringify({ error: `unexpected error: ${detail}` }, null, 2));
+    } else {
+      console.log(`board: unexpected error: ${detail}`);
+    }
     process.exit(0);
   });
 }

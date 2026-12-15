@@ -426,6 +426,13 @@ printf '%s' "$BO" | grep -q 'would sweep my-repo/status (preview; older-than=7d,
 BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" node "$DIR/scripts/board.mjs" sweep --apply --include-cos --dry-run 2>&1)
 printf '%s' "$BO" | grep -q 'dry-run overrides --apply' && printf '%s' "$BO" | grep -q 'include-cos=true' \
   && ok "board.mjs sweep --dry-run overrides --apply safely" || bad "sweep apply dry-run: $BO"
+NOPS_BIN="$SCRATCH/nops-bin"
+mkdir -p "$NOPS_BIN"
+ln -sf "$(command -v node)" "$NOPS_BIN/node"
+ln -sf "$(command -v python3)" "$NOPS_BIN/python3"
+BO=$(cd "$SCRATCH/My.Repo" && HOME="$SNH" PATH="$NOPS_BIN" "$NOPS_BIN/python3" -B "$DIR/scripts/board.py" sweep --older-than=14d --dry-run --json 2>&1)
+printf '%s' "$BO" | grep -q '"mode": "dry-run"' && printf '%s' "$BO" | grep -q '"olderThan": "14d"' \
+  && ok "board.py sweep runs cleanly without ps or git in PATH" || bad "sweep no-ps PATH: $BO"
 for f in "$DIR"/charters/*.md; do
   [ "$(basename "$f")" = catalogue.md ] && continue
   grep -q 'board.py checkin' "$f" && ok "$(basename "$f") checks in on start" || bad "$(basename "$f") never checks in"

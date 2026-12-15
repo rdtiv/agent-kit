@@ -20,6 +20,7 @@ Options: --channel <path>, --seat <name>, --attach <file>, --no-sync, --force, -
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -113,19 +114,27 @@ def main() -> None:
         print(__doc__.strip())
         return
 
+    json_mode = "--json" in argv
+
+    def emit_error(msg: str) -> None:
+        if json_mode:
+            print(json.dumps({"error": msg}))
+        else:
+            print(f"board: {msg}")
+
     node = shutil.which("node")
     script = Path(__file__).with_name("board.mjs")
     if not node:
-        print("board: node is not installed, cannot run board.mjs")
+        emit_error("node is not installed, cannot run board.mjs")
         return
     if not script.is_file():
-        print(f"board: {script} is missing (re-run ./install.sh)")
+        emit_error(f"{script} is missing (re-run ./install.sh)")
         return
 
     extra: list[str] = []
-    # Machine-registry commands are cross-platform (macOS, Linux, Windows) and must never
-    # invoke Unix `ps` (via `seat.session_record`) or `git` before delegating to Node.
-    if sub not in {"register-machine", "machines"}:
+    # Cross-platform commands (macOS, Linux, Windows) must never invoke Unix `ps`
+    # (via `seat.session_record`) or `git` before delegating to Node.
+    if sub not in {"register-machine", "machines", "sweep"}:
         rec = session_record() or {}
         cwd = rec.get("cwd") or os.getcwd()
         project = project_name(cwd)
@@ -140,7 +149,7 @@ def main() -> None:
             if seat:
                 extra.extend(["--seat", seat])
 
-    timeout_s = 45.0
+    timeout_s = 120.0 if sub == "sweep" else 45.0
     if sub == "inbox":
         wait_s = parse_wait_seconds(flag_value(argv, "--wait"))
         if wait_s is not None:
@@ -149,11 +158,11 @@ def main() -> None:
     try:
         r = subprocess.run([node, str(script), *argv, *extra], timeout=timeout_s)
         if r.returncode != 0:
-            print(f"board: board.mjs exited {r.returncode}")
+            emit_error(f"board.mjs exited {r.returncode}")
     except subprocess.TimeoutExpired:
-        print(f"board: board.mjs did not answer within {int(timeout_s)} s")
+        emit_error(f"board.mjs did not answer within {int(timeout_s)} s")
     except OSError as exc:
-        print(f"board: could not start board.mjs: {exc}")
+        emit_error(f"could not start board.mjs: {exc}")
 
 
 if __name__ == "__main__":
