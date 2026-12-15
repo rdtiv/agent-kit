@@ -564,24 +564,32 @@ echo
 # ---------------------------------------------------------------------------
 echo "--- .gitignore ---"
 GITIGNORE="$REPO/.gitignore"
-if [ -f "$GITIGNORE" ] && grep -qE '^/?\.claude/?[[:space:]]*$' "$GITIGNORE"; then
+dir_ignore_line=""
+if [ -f "$GITIGNORE" ]; then
+  # Last-match-wins for directory-level .claude ignores: a later !.claude/
+  # rescues an earlier .claude/, while a later .claude/ re-ignores it.
+  last_dir_rule="$(awk '/^!?\/?\.claude\/?[[:space:]]*$/ { line = NR ":" $0 } END { print line }' "$GITIGNORE")"
+  case "${last_dir_rule#*:}" in
+    ""|"!"*) dir_ignore_line="" ;;
+    *) dir_ignore_line="$last_dir_rule" ;;
+  esac
+fi
+if [ -n "$dir_ignore_line" ]; then
   # A directory-level ignore cannot be fixed with allow-lines: Git never looks
   # inside an ignored directory, so nothing under it can be re-included.
-  dir_line="$(grep -nE '^/?\.claude/?[[:space:]]*$' "$GITIGNORE" | head -1)"
-  echo "  WARNING: .gitignore ignores the whole .claude directory (line ${dir_line%%:*}: ${dir_line#*:})."
+  echo "  WARNING: .gitignore ignores the whole .claude directory (line ${dir_ignore_line%%:*}: ${dir_ignore_line#*:})."
   echo "  Git cannot re-include files under an ignored directory, so every synced file stays untracked."
   echo "  Replace it with .claude/* plus allow-lines: !.claude/agents/ !.claude/hooks/ !.claude/commands/"
   echo "  !.claude/scripts/ !.claude/workflows/ !.claude/.agent-kit-version"
-  WARNINGS+=(".gitignore ignores the .claude directory itself (${dir_line#*:}); Git cannot re-include files under it — use .claude/* plus allow-lines")
+  WARNINGS+=(".gitignore ignores the .claude directory itself (${dir_ignore_line#*:}); Git cannot re-include files under it — use .claude/* plus allow-lines")
 elif [ -f "$GITIGNORE" ] && grep -qE '^/?\.claude/\*[[:space:]]*$' "$GITIGNORE"; then
   missing=()
   # .agent-kit-version belongs in this list: a blanket .claude/* sweeps the
   # provenance stamp up too, so it gets written but never tracked — every fresh
   # clone then reports "unstamped" and --scan quietly lies about what is deployed.
-  for pat in '!.claude/agents/' '!.claude/hooks/' '!.claude/commands/' \
-             '!.claude/scripts/' '!.claude/workflows/' \
-             '!.claude/.agent-kit-version'; do
-    grep -qF "$pat" "$GITIGNORE" || missing+=("$pat")
+  for pat in '!.claude/agents/' '!.claude/hooks/' '!.claude/commands/' '!.claude/scripts/' '!.claude/workflows/' '!.claude/.agent-kit-version'; do
+    rel="${pat#!.claude/}"
+    grep -qE "^!/?\.claude/${rel//./\\.}[[:space:]]*$" "$GITIGNORE" || missing+=("$pat")
   done
   if [ "${#missing[@]}" -gt 0 ]; then
     echo "  WARNING: .gitignore ignores .claude/* but does not whitelist: ${missing[*]}"

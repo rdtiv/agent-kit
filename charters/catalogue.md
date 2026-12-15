@@ -37,7 +37,7 @@ cos chooses a team from here and changes it as the work changes.
 | analyst | `<XX>-analyst` | `seat analyst` (or `claude --agent analyst -n <project>-analyst`) |
 | ops | `ops` | `seat ops` (or `claude --agent ops -n ops`) |
 
-`./install.sh` installs `cos` and `seat` in `~/.local/bin` (backed by `~/.claude/scripts/seat-launch.mjs`). Running `cos` in a repository resolves `<XX>-cos` (reusing an existing `<XX>-cos` handoff or Board thread if present, otherwise deriving two-letter initials from the main checkout name, or taking an explicit prefix such as `cos vb`) and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` on launch. Pass `--no-prime` for a blank prompt or `--dry-run` to print the command without launching.
+`./install.sh` installs `scripts/seat-launch.mjs` into `~/.claude/scripts/` and `cos`/`seat` shims in `~/.local/bin`. Running `cos` in a repository resolves `<XX>-cos` (reusing an existing local `<XX>-cos` handoff or open Board thread on this machine if present, otherwise deriving two-letter initials from the main checkout name, or taking an explicit prefix such as `cos ap`) and primes the session to run `board.py checkin`, `fetch-handoff`, `inbox --unread`, and `seat.py` on launch (with `--channel agent-kit/status` on both Board calls for `ops`). Pass `--no-prime` for a blank prompt or `--dry-run` to print the command without launching.
 
 A project may also set its default role in `.claude/settings.json`: `"agent": "cos"`, or `"analyst"` in an analysis repository.
 Then plain `claude` in that repo starts the role, and its handoff and briefing use the name `<project>-<role>` (`ops`

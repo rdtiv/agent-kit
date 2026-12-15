@@ -11,10 +11,10 @@ handoff for you. You know nothing of its work except what that file says.
 
 2. Read the handoff at that path, all of it. If you did not already run them on startup,
    first run `uv run python ~/.claude/scripts/board.py checkin` (the ops seat adds
-   `--channel agent-kit/status`, as its charter says), which registers or resumes this
-   seat's thread on `<repo>/status`, and then
-   `uv run python ~/.claude/scripts/board.py fetch-handoff`, so a
-   newer handoff from another machine is fetched into that local handoff file (keeping
+   `--channel agent-kit/status` to both `checkin` and `fetch-handoff`, as its charter says),
+   which registers or resumes this seat's thread on `<repo>/status`, and then
+   `uv run python ~/.claude/scripts/board.py fetch-handoff` (with `--channel agent-kit/status`
+   for ops), so a newer handoff from another machine is fetched into that local handoff file (keeping
    the older local copy as `.md.prev`, and preserving unuploaded local edits when a sync
    baseline exists). Use
    `board.py fetch-handoff --stdout` to inspect Board's copy without touching disk, or
