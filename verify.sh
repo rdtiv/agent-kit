@@ -1338,6 +1338,184 @@ grep -q "herdr tab create" "$DIR/charters/cos.md" \
   && ok "charters/cos.md requires separate Herdr tabs (never split panes) for seats" \
   || bad "charters/cos.md must mandate herdr tab create and forbid split panes"
 
+# 11. merge-runtime-hooks.mjs / install.sh merges Antigravity sandbox permissions.allow non-destructively.
+AGY_SET_HOME="$SCRATCH/agy-set-home"
+mkdir -p "$AGY_SET_HOME/.gemini/antigravity-cli"
+cat > "$AGY_SET_HOME/.gemini/antigravity-cli/settings.json" <<'EOF'
+{
+  "agentMode": "auto",
+  "permissions": {
+    "allow": [
+      "command(git diff)"
+    ],
+    "deny": [
+      "command(sudo)"
+    ]
+  }
+}
+EOF
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$AGY_SET_HOME" bash "$DIR/install.sh" >/dev/null
+AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$AGY_SET_HOME" bash "$DIR/install.sh" >"$SCRATCH/agy-set-rerun.log" 2>&1
+node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const home = process.argv[1];
+  const cfg = JSON.parse(fs.readFileSync(path.join(home, ".gemini/antigravity-cli/settings.json"), "utf8"));
+  const norm = (p) => path.resolve(p).replace(/^[A-Za-z]:/, "").replace(/\\/g, "/");
+  const want = [
+    "command(git diff)",
+    `read_file(${norm(path.join(home, ".claude/scripts"))})`,
+    `read_file(${norm(path.join(home, ".claude/lib/board"))})`,
+    `read_file(${norm(path.join(home, ".claude/charters"))})`,
+    `write_file(${norm(path.join(home, "dev/handoffs"))})`,
+  ];
+  if (cfg.agentMode !== "auto") process.exit(1);
+  if (JSON.stringify(cfg.permissions?.deny) !== JSON.stringify(["command(sudo)"])) process.exit(1);
+  if (JSON.stringify(cfg.permissions?.allow) !== JSON.stringify(want)) process.exit(1);
+' "$AGY_SET_HOME" \
+  && grep -q 'antigravity settings.json: sandbox allow-list already current' "$SCRATCH/agy-set-rerun.log" \
+  && ok "install.sh merges Antigravity sandbox permissions.allow non-destructively and idempotently" \
+  || bad "Antigravity sandbox settings merge failed in $AGY_SET_HOME"
+
+# Guard: malformed JSON, non-object permissions, non-array allow, symlinks, and symlinked parents stay untouched.
+AGY_BAD1="$SCRATCH/agy-bad1"; mkdir -p "$AGY_BAD1/.gemini/antigravity-cli"
+printf '{broken' > "$AGY_BAD1/.gemini/antigravity-cli/settings.json"
+AGY_BAD2="$SCRATCH/agy-bad2"; mkdir -p "$AGY_BAD2/.gemini/antigravity-cli"
+printf '{"permissions": "nope"}\n' > "$AGY_BAD2/.gemini/antigravity-cli/settings.json"
+AGY_BAD3="$SCRATCH/agy-bad3"; mkdir -p "$AGY_BAD3/.gemini/antigravity-cli"
+printf '{"permissions": {"allow": "nope"}}\n' > "$AGY_BAD3/.gemini/antigravity-cli/settings.json"
+AGY_BAD4="$SCRATCH/agy-bad4"; mkdir -p "$AGY_BAD4/.gemini"
+ln -s /tmp "$AGY_BAD4/.gemini/antigravity-cli"
+AGY_BAD5="$SCRATCH/agy-bad5"; mkdir -p "$AGY_BAD5/.gemini/antigravity-cli"
+ln -s /tmp/nope-agy "$AGY_BAD5/.gemini/antigravity-cli/settings.json"
+HOME="$AGY_BAD1" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+HOME="$AGY_BAD2" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+HOME="$AGY_BAD3" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+HOME="$AGY_BAD4" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+HOME="$AGY_BAD5" node "$DIR/settings/merge-runtime-hooks.mjs" >/dev/null 2>&1
+[ "$(cat "$AGY_BAD1/.gemini/antigravity-cli/settings.json")" = "{broken" ] \
+  && [ "$(cat "$AGY_BAD2/.gemini/antigravity-cli/settings.json")" = '{"permissions": "nope"}' ] \
+  && [ "$(cat "$AGY_BAD3/.gemini/antigravity-cli/settings.json")" = '{"permissions": {"allow": "nope"}}' ] \
+  && [ -L "$AGY_BAD4/.gemini/antigravity-cli" ] \
+  && [ -L "$AGY_BAD5/.gemini/antigravity-cli/settings.json" ] \
+  && ok "merge-runtime-hooks.mjs refuses to clobber malformed Antigravity settings or symlinks" \
+  || bad "merge-runtime-hooks.mjs modified malformed Antigravity settings or symlink"
+
+# 12. seat-launch.mjs forwards unset BOARD_SCOPE / BOARD_URL from ~/.claude/settings.json to agy/grok only.
+FWD_HOME="$SCRATCH/fwd-verify-home"; mkdir -p "$FWD_HOME/.claude"
+cat > "$FWD_HOME/.claude/settings.json" <<'EOF'
+{"env":{"BOARD_SCOPE":"acme-team","BOARD_URL":"https://api.vercel.com/v1/messageboard/boards/b1?teamId=t1","BOARD_TOKEN":"secret-nope"}}
+EOF
+FWD_AGY=$(cd "$SL_REPO" && env -u AGENT_KIT_NO_BOARD -u BOARD_SCOPE -u BOARD_URL -u BOARD_NAME -u BOARD_TOKEN -u AGENT_KIT_HANDOFFS_DIR HOME="$FWD_HOME" node "$DIR/scripts/seat-launch.mjs" review --agy --dry-run --json)
+FWD_CLAUDE=$(cd "$SL_REPO" && env -u AGENT_KIT_NO_BOARD -u BOARD_SCOPE -u BOARD_URL -u BOARD_NAME -u BOARD_TOKEN -u AGENT_KIT_HANDOFFS_DIR HOME="$FWD_HOME" node "$DIR/scripts/seat-launch.mjs" dev --dry-run --json)
+FWD_OVERRIDE=$(cd "$SL_REPO" && env -u AGENT_KIT_NO_BOARD -u BOARD_SCOPE -u BOARD_NAME -u BOARD_TOKEN -u AGENT_KIT_HANDOFFS_DIR HOME="$FWD_HOME" BOARD_URL="http://127.0.0.1:4321" node "$DIR/scripts/seat-launch.mjs" dev --grok --dry-run --json)
+node -e '
+  const a = JSON.parse(process.argv[1]);
+  const c = JSON.parse(process.argv[2]);
+  const o = JSON.parse(process.argv[3]);
+  if (a.env.BOARD_SCOPE !== "acme-team" || !a.env.BOARD_URL || a.env.BOARD_TOKEN) process.exit(1);
+  if (c.env.BOARD_SCOPE || c.env.BOARD_URL) process.exit(1);
+  if (o.env.BOARD_SCOPE || o.env.BOARD_URL) process.exit(1);
+' "$FWD_AGY" "$FWD_CLAUDE" "$FWD_OVERRIDE" \
+  && ok "seat-launch.mjs forwards unset BOARD_SCOPE/BOARD_URL to agy/grok without leaking BOARD_TOKEN" \
+  || bad "seat-launch.mjs BOARD_* forwarding check failed: $FWD_AGY / $FWD_CLAUDE / $FWD_OVERRIDE"
+
+# 13. install.sh probes nvm (alias/default, chained alias, unreadable alias fallback, broken-binary skip), volta, fnm, mise, asdf.
+REAL_NODE_BIN="$(node -p 'process.execPath')"
+NODE_FREE_BIN="$SCRATCH/node-free-bin"
+mkdir -p "$NODE_FREE_BIN"
+for tool in bash sh dirname basename mkdir cp find chmod rm grep head sed cat mv mktemp awk tr uname readlink ln; do
+  tp="$(command -v "$tool" 2>/dev/null || true)"
+  [ -n "$tp" ] && [ -x "$tp" ] && ln -sf "$tp" "$NODE_FREE_BIN/$tool"
+done
+
+make_tagged_node() {
+  local dest="$1" tag="$2"
+  mkdir -p "$(dirname "$dest")"
+  cat > "$dest" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" != "--version" ]; then
+  printf '%s\n' "$tag" >> "\$PROBE_PICKED_LOG"
+fi
+exec "$REAL_NODE_BIN" "\$@"
+EOF
+  chmod +x "$dest"
+}
+
+# (a) nvm chained alias/default -> major prefix 24 selects v24.22.1 over v24.14.1 and v26.0.0.
+NVM_HOME="$SCRATCH/nvm-home"
+mkdir -p "$NVM_HOME/.nvm/alias/lts"
+printf 'lts/*\n' > "$NVM_HOME/.nvm/alias/default"
+printf '24\n' > "$NVM_HOME/.nvm/alias/lts/*"
+make_tagged_node "$NVM_HOME/.nvm/versions/node/v24.14.1/bin/node" "nvm-24.14.1"
+make_tagged_node "$NVM_HOME/.nvm/versions/node/v24.22.1/bin/node" "nvm-24.22.1"
+make_tagged_node "$NVM_HOME/.nvm/versions/node/v26.0.0/bin/node" "nvm-26.0.0"
+NVM_LOG="$SCRATCH/nvm-picked.log"; : > "$NVM_LOG"
+env -i HOME="$NVM_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$NVM_LOG" \
+  AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+  "$NODE_FREE_BIN/bash" "$DIR/install.sh" >"$SCRATCH/nvm-install.log" 2>&1 \
+  && grep -qx "nvm-24.22.1" "$NVM_LOG" \
+  && ! grep -qx "nvm-24.14.1" "$NVM_LOG" \
+  && ! grep -qx "nvm-26.0.0" "$NVM_LOG" \
+  && [ -f "$NVM_HOME/.claude/settings.json" ] \
+  && ok "install.sh probes nvm chained alias/default and picks highest matching semver (v24.22.1)" \
+  || bad "install.sh nvm alias probe failed: $(cat "$NVM_LOG" 2>/dev/null) / $(cat "$SCRATCH/nvm-install.log" 2>/dev/null)"
+
+# (b) nvm with unreadable alias/default skips broken higher version and falls back to highest runnable semver.
+NVM_FB_HOME="$SCRATCH/nvm-fb-home"
+mkdir -p "$NVM_FB_HOME/.nvm/alias" "$NVM_FB_HOME/.nvm/versions/node/v26.1.0/bin"
+printf '22\n' > "$NVM_FB_HOME/.nvm/alias/default"
+chmod 000 "$NVM_FB_HOME/.nvm/alias/default"
+# Root containers bypass chmod 000; remove the alias file if still readable so fallback still exercises.
+if [ -r "$NVM_FB_HOME/.nvm/alias/default" ]; then
+  rm -f "$NVM_FB_HOME/.nvm/alias/default"
+fi
+printf '#!/usr/bin/env bash\nexit 127\n' > "$NVM_FB_HOME/.nvm/versions/node/v26.1.0/bin/node"
+chmod +x "$NVM_FB_HOME/.nvm/versions/node/v26.1.0/bin/node"
+make_tagged_node "$NVM_FB_HOME/.nvm/versions/node/v22.9.0/bin/node" "nvm-22.9.0"
+make_tagged_node "$NVM_FB_HOME/.nvm/versions/node/v24.2.0/bin/node" "nvm-24.2.0"
+NVM_FB_LOG="$SCRATCH/nvm-fb-picked.log"; : > "$NVM_FB_LOG"
+env -i HOME="$NVM_FB_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$NVM_FB_LOG" \
+  AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+  "$NODE_FREE_BIN/bash" "$DIR/install.sh" >"$SCRATCH/nvm-fb-install.log" 2>&1 \
+  && grep -qx "nvm-24.2.0" "$NVM_FB_LOG" \
+  && ! grep -qx "nvm-22.9.0" "$NVM_FB_LOG" \
+  && ok "install.sh nvm fallback handles unreadable alias, skips non-runnable node, and picks highest semver" \
+  || bad "install.sh nvm fallback failed: $(cat "$NVM_FB_LOG" 2>/dev/null) / $(cat "$SCRATCH/nvm-fb-install.log" 2>/dev/null)"
+chmod 644 "$NVM_FB_HOME/.nvm/alias/default" 2>/dev/null || true
+
+# (c) volta, fnm (node-versions), mise, and asdf probing works over node-free SSH PATH.
+VOLTA_TEST_HOME="$SCRATCH/volta-home"
+make_tagged_node "$VOLTA_TEST_HOME/.volta/bin/node" "volta-node"
+VOLTA_LOG="$SCRATCH/volta-picked.log"; : > "$VOLTA_LOG"
+FNM_TEST_HOME="$SCRATCH/fnm-home"
+make_tagged_node "$FNM_TEST_HOME/.local/share/fnm/node-versions/v24.5.0/installation/bin/node" "fnm-24.5.0"
+FNM_LOG="$SCRATCH/fnm-picked.log"; : > "$FNM_LOG"
+MISE_TEST_HOME="$SCRATCH/mise-home"
+make_tagged_node "$MISE_TEST_HOME/.local/share/mise/shims/node" "mise-node"
+MISE_LOG="$SCRATCH/mise-picked.log"; : > "$MISE_LOG"
+ASDF_TEST_HOME="$SCRATCH/asdf-home"
+make_tagged_node "$ASDF_TEST_HOME/.asdf/shims/node" "asdf-node"
+ASDF_LOG="$SCRATCH/asdf-picked.log"; : > "$ASDF_LOG"
+env -i HOME="$VOLTA_TEST_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$VOLTA_LOG" \
+  AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+  "$NODE_FREE_BIN/bash" "$DIR/install.sh" >/dev/null 2>&1 \
+  && grep -qx "volta-node" "$VOLTA_LOG" \
+  && env -i HOME="$FNM_TEST_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$FNM_LOG" \
+    AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+    "$NODE_FREE_BIN/bash" "$DIR/install.sh" >/dev/null 2>&1 \
+  && grep -qx "fnm-24.5.0" "$FNM_LOG" \
+  && env -i HOME="$MISE_TEST_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$MISE_LOG" \
+    AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+    "$NODE_FREE_BIN/bash" "$DIR/install.sh" >/dev/null 2>&1 \
+  && grep -qx "mise-node" "$MISE_LOG" \
+  && env -i HOME="$ASDF_TEST_HOME" PATH="$NODE_FREE_BIN" PROBE_PICKED_LOG="$ASDF_LOG" \
+    AGENT_KIT_NO_SYSTEM_NODE_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 \
+    "$NODE_FREE_BIN/bash" "$DIR/install.sh" >/dev/null 2>&1 \
+  && grep -qx "asdf-node" "$ASDF_LOG" \
+  && ok "install.sh probes volta, fnm, mise, and asdf over node-free non-interactive PATH" \
+  || bad "install.sh version-manager probe failed: volta=$(cat "$VOLTA_LOG" 2>/dev/null) fnm=$(cat "$FNM_LOG" 2>/dev/null) mise=$(cat "$MISE_LOG" 2>/dev/null) asdf=$(cat "$ASDF_LOG" 2>/dev/null)"
+
 # ---------------------------------------------------------------------------
 printf '\n'
 # ---------------------------------------------------------------------------
