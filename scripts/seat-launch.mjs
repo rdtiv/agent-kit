@@ -472,6 +472,65 @@ export function parseCliArgs(argv) {
   };
 }
 
+const CLAUDE_SETTINGS_BOARD_ENV_KEYS = ["BOARD_SCOPE", "BOARD_URL", "BOARD_NAME"];
+
+function resolveHomeDir(env = process.env) {
+  const raw = typeof env?.HOME === "string" ? env.HOME.trim() : "";
+  return raw || homedir();
+}
+
+export function readClaudeSettingsBoardEnv(env = process.env) {
+  // If the caller already selected a Board endpoint or scope in the shell environment,
+  // do not mix in routing variables from ~/.claude/settings.json.
+  const hasShellBoard = Boolean(
+    (typeof env?.BOARD_URL === "string" && env.BOARD_URL.trim()) ||
+      (typeof env?.BOARD_SCOPE === "string" && env.BOARD_SCOPE.trim()),
+  );
+  if (hasShellBoard) return {};
+
+  // If the caller explicitly chose BOARD_NAME in the shell, allow BOARD_SCOPE from
+  // settings.json so the named board resolves inside the configured team, but never
+  // import BOARD_URL (a Vercel discovery URL embeds a board id/name that overrides
+  // BOARD_NAME in buildHostedBoardOptions) or BOARD_NAME.
+  const hasShellBoardName = Boolean(typeof env?.BOARD_NAME === "string" && env.BOARD_NAME.trim());
+
+  const settingsPath = join(resolveHomeDir(env), ".claude", "settings.json");
+  if (!existsSync(settingsPath)) return {};
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const settingsEnv = parsed.env;
+  if (!settingsEnv || typeof settingsEnv !== "object" || Array.isArray(settingsEnv)) return {};
+
+  const forwarded = {};
+  for (const key of CLAUDE_SETTINGS_BOARD_ENV_KEYS) {
+    if (hasShellBoardName && (key === "BOARD_NAME" || key === "BOARD_URL")) {
+      continue;
+    }
+    const raw = settingsEnv[key];
+    if (typeof raw !== "string") continue;
+    const val = raw.trim();
+    if (!val || /[\x00-\x1f\x7f]/.test(val)) continue;
+    if (key === "BOARD_URL") {
+      try {
+        const u = new URL(val);
+        if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+    }
+    forwarded[key] = val;
+  }
+  return forwarded;
+}
+
 export function buildLaunchPlan(argv, env = process.env) {
   const parsed = parseCliArgs(argv);
   if (parsed.help) return { help: true };
@@ -497,7 +556,7 @@ export function buildLaunchPlan(argv, env = process.env) {
   }
 
   const project = resolveProjectName(resolvedCwd);
-  const handoffsDir = env.AGENT_KIT_HANDOFFS_DIR || join(homedir(), "dev", "handoffs");
+  const handoffsDir = env.AGENT_KIT_HANDOFFS_DIR || join(resolveHomeDir(env), "dev", "handoffs");
   const { seat, source } = resolveSeatName({
     project,
     role: roleInfo.role,
@@ -516,6 +575,7 @@ export function buildLaunchPlan(argv, env = process.env) {
 
   const noBoard = parsed.noBoard || env.AGENT_KIT_NO_BOARD === "1";
   const prime = parsed.noPrime ? null : buildPrimePrompt({ role: roleInfo.role, seat, runtime, noBoard });
+  const forwardedBoardEnv = !noBoard && runtime !== "claude" ? readClaudeSettingsBoardEnv(env) : {};
 
   let bin;
   let args;
@@ -530,6 +590,7 @@ export function buildLaunchPlan(argv, env = process.env) {
     bin = env.AGENT_KIT_AGY_BIN || "agy";
     args = prime ? ["-i", prime, ...parsed.passthrough] : [...parsed.passthrough];
     launchEnv = {
+      ...forwardedBoardEnv,
       AGENT_KIT_SEAT: seat,
       AGENT_KIT_ROLE: roleInfo.role,
       AGENT_KIT_RUNTIME: "gemini",
@@ -539,6 +600,7 @@ export function buildLaunchPlan(argv, env = process.env) {
     bin = env.AGENT_KIT_GROK_BIN || "grok";
     args = prime ? ["--rules", prime, ...parsed.passthrough] : [...parsed.passthrough];
     launchEnv = {
+      ...forwardedBoardEnv,
       AGENT_KIT_SEAT: seat,
       AGENT_KIT_ROLE: roleInfo.role,
       AGENT_KIT_RUNTIME: "grok",

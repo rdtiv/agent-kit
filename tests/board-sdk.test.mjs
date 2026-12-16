@@ -3203,6 +3203,199 @@ printf 'PORT=%s\nTF=%s\nREPAIRED_STATE=%s\nSURVIVED=yes\n' "$AGENT_KIT_LAUNCHER_
     });
   }
 
+  // 18g. seat-launch.mjs forwards unset BOARD_SCOPE / BOARD_URL / BOARD_NAME from ~/.claude/settings.json
+  // to non-Claude runtimes without leaking secrets or overriding explicit shell env / --no-board.
+  {
+    const { buildLaunchPlan, readClaudeSettingsBoardEnv } = await import(
+      pathToFileURL(join(REPO_DIR, "scripts", "seat-launch.mjs")).href
+    );
+    const fwdHome = join(scratch, "fwd-home");
+    const fwdRepo = join(scratch, "fwd-repo");
+    mkdirSync(join(fwdHome, ".claude"), { recursive: true });
+    mkdirSync(fwdRepo, { recursive: true });
+    await execFileAsync("git", ["init", "-q"], { cwd: fwdRepo });
+
+    writeFileSync(
+      join(fwdHome, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          BOARD_SCOPE: "acme-team",
+          BOARD_URL: boardUrl,
+          BOARD_NAME: "ops-board",
+          BOARD_TOKEN: "secret-should-never-forward",
+          UNRELATED_KEY: "ignore-me",
+        },
+      }),
+    );
+
+    const baseEnv = { HOME: fwdHome };
+    const agyPlan = buildLaunchPlan(["review", "fr-review", "--agy", "--cwd", fwdRepo], baseEnv);
+    const grokPlan = buildLaunchPlan(["dev", "fr-dev", "--grok", "--cwd", fwdRepo], baseEnv);
+    const claudePlan = buildLaunchPlan(["dev", "fr-claude", "--cwd", fwdRepo], baseEnv);
+    const noBoardPlan = buildLaunchPlan(["review", "fr-nb", "--agy", "--no-board", "--cwd", fwdRepo], baseEnv);
+    const shellUrlPlan = buildLaunchPlan(["review", "fr-override", "--agy", "--cwd", fwdRepo], {
+      HOME: fwdHome,
+      BOARD_URL: "http://127.0.0.1:9999",
+    });
+    const shellScopePlan = buildLaunchPlan(["dev", "fr-scope", "--grok", "--cwd", fwdRepo], {
+      HOME: fwdHome,
+      BOARD_SCOPE: "other-team",
+    });
+
+    // Shell BOARD_NAME alone must NOT import a conflicting Vercel settings BOARD_URL
+    // (which would silently override BOARD_NAME in buildHostedBoardOptions), while still
+    // retaining compatible BOARD_SCOPE.
+    const nameConflictHome = join(scratch, "fwd-name-home");
+    mkdirSync(join(nameConflictHome, ".claude"), { recursive: true });
+    writeFileSync(
+      join(nameConflictHome, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          BOARD_SCOPE: "acme-team",
+          BOARD_URL: "https://api.vercel.com/v1/messageboard/boards/other?teamId=acme-team",
+          BOARD_NAME: "settings-board",
+        },
+      }),
+    );
+    const shellNamePlan = buildLaunchPlan(["review", "fr-name", "--agy", "--cwd", fwdRepo], {
+      HOME: nameConflictHome,
+      BOARD_NAME: "chosen",
+    });
+    const effectiveHostedForShellName = buildHostedBoardOptions({
+      rawUrl: shellNamePlan.env.BOARD_URL || "",
+      boardScope: shellNamePlan.env.BOARD_SCOPE || "",
+      boardName: "chosen",
+      inGhActions: true,
+    });
+
+    // Reject URLs containing credentials, non-http(s) schemes, control chars, or invalid JSON.
+    const badHome = join(scratch, "fwd-bad-home");
+    mkdirSync(join(badHome, ".claude"), { recursive: true });
+    writeFileSync(
+      join(badHome, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          BOARD_URL: "https://user:pass@api.example.com/board",
+          BOARD_SCOPE: "bad\nscope",
+          BOARD_NAME: "clean-name",
+        },
+      }),
+    );
+    const badFiltered = readClaudeSettingsBoardEnv({ HOME: badHome });
+
+    const brokenHome = join(scratch, "fwd-broken-home");
+    mkdirSync(join(brokenHome, ".claude"), { recursive: true });
+    writeFileSync(join(brokenHome, ".claude", "settings.json"), "{broken json");
+    const brokenFiltered = readClaudeSettingsBoardEnv({ HOME: brokenHome });
+
+    // End-to-end launch: fake agy receives BOARD_URL + BOARD_SCOPE from ~/.claude/settings.json
+    // and seat-launch pre-launch checkin + exit checkout hit mock Board cleanly with no shell BOARD_*.
+    const e2eHome = join(scratch, "fwd-e2e-home");
+    mkdirSync(join(e2eHome, ".claude"), { recursive: true });
+    writeFileSync(
+      join(e2eHome, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          BOARD_SCOPE: "acme-team",
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "secret-should-never-forward",
+        },
+      }),
+    );
+    const e2eBin = join(scratch, "fake-agy-fwd.sh");
+    const e2eLog = join(scratch, "fake-agy-fwd.log");
+    writeFileSync(
+      e2eBin,
+      `#!/usr/bin/env bash
+printf 'SCOPE=%s\nURL=%s\nTOKEN=%s\n' "\${BOARD_SCOPE:-}" "\${BOARD_URL:-}" "\${BOARD_TOKEN:-}" > "$FAKE_FWD_LOG"
+`,
+    );
+    chmodSync(e2eBin, 0o755);
+    const e2eEnv = cleanSeatEnv({
+      HOME: e2eHome,
+      BOARD_TOKEN: "shell-test-token",
+      AGENT_KIT_BOARD_MJS: BOARD_MJS,
+      AGENT_KIT_AGY_BIN: e2eBin,
+      FAKE_FWD_LOG: e2eLog,
+    });
+    delete e2eEnv.BOARD_URL;
+    delete e2eEnv.BOARD_SCOPE;
+    delete e2eEnv.BOARD_NAME;
+    const { stderr: e2eStderr } = await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "fr-e2e", "--agy", "--cwd", fwdRepo],
+      { env: e2eEnv },
+    );
+    const e2eEnvOut = readFileSync(e2eLog, "utf8");
+    const e2eRoot = [...mock.messages.values()].find(
+      (m) => m.channel === "fwd-repo/status" && m.labels?.seat === "fr-e2e" && !m.re,
+    );
+
+    // Also confirm a child launched with Board ENABLED and NO shell BOARD_TOKEN forwards
+    // BOARD_SCOPE + BOARD_URL while never inheriting settings.json's BOARD_TOKEN.
+    const e2eNoTokLog = join(scratch, "fake-agy-notok.log");
+    const e2eNoTokEnv = cleanSeatEnv({
+      HOME: e2eHome,
+      AGENT_KIT_BOARD_MJS: BOARD_MJS,
+      AGENT_KIT_AGY_BIN: e2eBin,
+      FAKE_FWD_LOG: e2eNoTokLog,
+    });
+    delete e2eNoTokEnv.BOARD_URL;
+    delete e2eNoTokEnv.BOARD_SCOPE;
+    delete e2eNoTokEnv.BOARD_NAME;
+    delete e2eNoTokEnv.BOARD_TOKEN;
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "review", "fr-notok", "--agy", "--cwd", fwdRepo],
+      { env: e2eNoTokEnv },
+    );
+    const e2eNoTokOut = readFileSync(e2eNoTokLog, "utf8");
+
+    check("seat-launch forwards unset BOARD_SCOPE/BOARD_URL/BOARD_NAME from ~/.claude/settings.json safely", () => {
+      assert.equal(agyPlan.env.BOARD_SCOPE, "acme-team");
+      assert.equal(agyPlan.env.BOARD_URL, boardUrl);
+      assert.equal(agyPlan.env.BOARD_NAME, "ops-board");
+      assert.equal(agyPlan.env.BOARD_TOKEN, undefined, "must never forward BOARD_TOKEN");
+      assert.equal(agyPlan.env.UNRELATED_KEY, undefined, "must never forward unrelated env keys");
+
+      assert.equal(grokPlan.env.BOARD_SCOPE, "acme-team");
+      assert.equal(grokPlan.env.BOARD_URL, boardUrl);
+      assert.equal(grokPlan.env.BOARD_TOKEN, undefined);
+
+      assert.equal(claudePlan.env.BOARD_SCOPE, undefined, "Claude reads settings.json natively");
+      assert.equal(claudePlan.env.BOARD_URL, undefined);
+
+      assert.equal(noBoardPlan.env.BOARD_SCOPE, undefined, "--no-board must suppress forwarding");
+      assert.equal(noBoardPlan.env.BOARD_URL, undefined);
+
+      assert.equal(shellUrlPlan.env.BOARD_SCOPE, undefined, "explicit shell BOARD_URL must not mix settings BOARD_SCOPE");
+      assert.equal(shellUrlPlan.env.BOARD_URL, undefined);
+      assert.equal(shellUrlPlan.env.BOARD_NAME, undefined);
+      assert.equal(shellScopePlan.env.BOARD_URL, undefined, "explicit shell BOARD_SCOPE must not be overridden by settings BOARD_URL");
+      assert.equal(shellScopePlan.env.BOARD_SCOPE, undefined);
+
+      assert.equal(shellNamePlan.env.BOARD_URL, undefined, "explicit shell BOARD_NAME must suppress settings BOARD_URL");
+      assert.equal(shellNamePlan.env.BOARD_NAME, undefined, "explicit shell BOARD_NAME must not be overwritten");
+      assert.equal(shellNamePlan.env.BOARD_SCOPE, "acme-team", "explicit shell BOARD_NAME retains compatible BOARD_SCOPE");
+      assert.deepEqual(effectiveHostedForShellName.opts, { team: "acme-team", name: "chosen" });
+
+      assert.deepEqual(badFiltered, { BOARD_NAME: "clean-name" }, "credentialed BOARD_URL and control-char values must be dropped");
+      assert.deepEqual(brokenFiltered, {}, "invalid JSON settings.json must fail open");
+
+      assert.match(e2eEnvOut, /SCOPE=acme-team/);
+      assert.match(e2eEnvOut, new RegExp(`URL=${boardUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      assert.match(e2eEnvOut, /TOKEN=shell-test-token/);
+      assert.doesNotMatch(e2eEnvOut, /secret-should-never-forward/);
+      assert.match(e2eNoTokOut, /SCOPE=acme-team/);
+      assert.match(e2eNoTokOut, new RegExp(`URL=${boardUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      assert.match(e2eNoTokOut, /TOKEN=\n/);
+      assert.equal(e2eStderr.trim(), "", "forwarded BOARD_URL/BOARD_SCOPE should produce clean stderr");
+      assert.ok(e2eRoot, "forwarded BOARD_URL must let pre-launch checkin reach mock Board");
+      assert.equal(e2eRoot.labels.runtime, "gemini");
+      assert.equal(e2eRoot.labels.closed, "true", "exit trap checkout must also use forwarded BOARD_URL");
+    });
+  }
+
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
   const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
   if (hasNodeSqlite) {

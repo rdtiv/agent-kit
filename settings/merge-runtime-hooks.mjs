@@ -1,13 +1,22 @@
 #!/usr/bin/env node
-// Idempotently install/update agent-kit global hooks for non-Claude interactive CLIs:
-//   - Antigravity CLI (`agy`): merges the `"agent-kit"` entry into ~/.gemini/config/hooks.json
-//     using Antigravity's direct SessionStart handler array schema while preserving all
-//     operator-defined hook entries untouched.
+// Idempotently install/update agent-kit global hooks and sandbox allow-list for non-Claude
+// interactive CLIs:
+//   - Antigravity CLI (`agy`):
+//     1. Merges the `"agent-kit"` entry into ~/.gemini/config/hooks.json using Antigravity's
+//        direct SessionStart handler array schema while preserving all operator-defined hook
+//        entries untouched.
+//     2. Non-destructively merges absolute-path `permissions.allow` entries into
+//        ~/.gemini/antigravity-cli/settings.json so Antigravity's terminal sandbox can read
+//        `~/.claude/scripts`, `~/.claude/lib/board`, and `~/.claude/charters` and write
+//        `~/dev/handoffs` without overriding operator preferences or deny/ask rules.
 //     Verified 2026-12-15 against first-party docs:
 //       - https://antigravity.google/docs/hooks/ (global hooks live at ~/.gemini/config/hooks.json;
 //         hooks in ~/.gemini/antigravity-cli/settings.json are explicitly NOT loaded)
-//       - https://antigravity.google/docs/settings (~/.gemini/antigravity-cli/settings.json is
-//         CLI preferences only)
+//       - https://antigravity.google/docs/settings (~/.gemini/antigravity-cli/settings.json holds
+//         CLI preferences and permissions)
+//       - https://antigravity.google/docs/sandbox/ & https://antigravity.google/docs/permissions
+//         (sandbox mounts derive from `permissions.allow` `read_file(<abs>)` / `write_file(<abs>)`;
+//         absolute paths are required when the terminal sandbox is enabled)
 //       - Antigravity exposes six events (SessionStart, PreToolUse, PostToolUse, PreInvocation,
 //         PostInvocation, Stop) and has NO SessionEnd event (`Stop` fires per turn). Checkout on
 //         exit is therefore handled by `seat-launch.mjs` (and `board.py sweep` for hard-killed panes).
@@ -28,7 +37,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 const HOME = homedir();
 
@@ -199,5 +208,63 @@ function reconcileGrokHooks() {
   console.log("grok hooks: written to ~/.grok/hooks/agent-kit.json");
 }
 
+function toAntigravityPath(p) {
+  return resolve(p).replace(/^[A-Za-z]:/, "").replace(/\\/g, "/");
+}
+
+function reconcileAntigravitySettings() {
+  const label = "~/.gemini/antigravity-cli/settings.json";
+  const dest = join(HOME, ".gemini", "antigravity-cli", "settings.json");
+  const info = inspectExisting(dest, label);
+  if (!info.ok) return;
+
+  let doc = {};
+  if (info.exists) {
+    try {
+      const parsed = JSON.parse(readFileSync(dest, "utf8"));
+      if (!isPlainObject(parsed)) {
+        console.log(`  ! ${label} is not a JSON object — left untouched.`);
+        return;
+      }
+      doc = parsed;
+    } catch {
+      console.log(`  ! ${label} is not valid JSON — left untouched.`);
+      return;
+    }
+  }
+
+  if (doc.permissions !== undefined && !isPlainObject(doc.permissions)) {
+    console.log(`  ! ${label} permissions is not a JSON object — left untouched.`);
+    return;
+  }
+  const permissions = isPlainObject(doc.permissions) ? doc.permissions : {};
+  if (permissions.allow !== undefined && !Array.isArray(permissions.allow)) {
+    console.log(`  ! ${label} permissions.allow is not a JSON array — left untouched.`);
+    return;
+  }
+
+  const desiredAllow = [
+    `read_file(${toAntigravityPath(join(HOME, ".claude", "scripts"))})`,
+    `read_file(${toAntigravityPath(join(HOME, ".claude", "lib", "board"))})`,
+    `read_file(${toAntigravityPath(join(HOME, ".claude", "charters"))})`,
+    `write_file(${toAntigravityPath(join(HOME, "dev", "handoffs"))})`,
+  ];
+
+  const existingAllow = Array.isArray(permissions.allow) ? permissions.allow : [];
+  const missing = desiredAllow.filter((entry) => !existingAllow.includes(entry));
+  if (info.exists && missing.length === 0) {
+    console.log("antigravity settings.json: sandbox allow-list already current — no change");
+    return;
+  }
+
+  doc.permissions = {
+    ...permissions,
+    allow: [...existingAllow, ...missing],
+  };
+  atomicWrite(dest, JSON.stringify(doc, null, 2) + "\n", info.mode);
+  console.log("antigravity settings.json: sandbox allow-list updated (~/.gemini/antigravity-cli/settings.json)");
+}
+
 reconcileAntigravityHooks();
+reconcileAntigravitySettings();
 reconcileGrokHooks();

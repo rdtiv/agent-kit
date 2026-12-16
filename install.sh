@@ -6,18 +6,142 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Fail fast before mutating $HOME if a runnable `node` is missing from PATH (common
-# over non-interactive SSH on macOS where Homebrew is not on the default PATH).
+# over non-interactive SSH on macOS/Linux where Homebrew or version managers like
+# nvm/fnm/volta/mise/asdf are only loaded by interactive shell profiles).
 has_runnable_node() {
   command -v node >/dev/null 2>&1 && node --version >/dev/null 2>&1
 }
-if ! has_runnable_node && [ -z "${AGENT_KIT_NO_PATH_PROBE:-}" ]; then
-  for candidate in /opt/homebrew/bin /usr/local/bin; do
-    if [ -f "$candidate/node" ] && [ -x "$candidate/node" ] && "$candidate/node" --version >/dev/null 2>&1; then
-      PATH="$candidate:$PATH"
-      export PATH
-      break
+is_runnable_node_dir() {
+  local dir="$1"
+  [ -n "$dir" ] && [ -f "$dir/node" ] && [ -x "$dir/node" ] && "$dir/node" --version >/dev/null 2>&1
+}
+prepend_node_dir() {
+  PATH="$1:$PATH"
+  export PATH
+}
+# Compare two semver directory names (`v<maj>.<min>.<pat>[-pre]`). Returns 0 if $1 > $2.
+# Written in pure bash (compatible with macOS bash 3.2) so minimal SSH PATHs work cleanly.
+semver_gt() {
+  local a="$1" b="$2"
+  local ver_re='^v([0-9]+)\.([0-9]+)\.([0-9]+)(-.*)?$'
+  local a_maj a_min a_pat a_stable b_maj b_min b_pat b_stable
+  [[ "$a" =~ $ver_re ]] || return 1
+  a_maj=$((10#${BASH_REMATCH[1]}))
+  a_min=$((10#${BASH_REMATCH[2]}))
+  a_pat=$((10#${BASH_REMATCH[3]}))
+  a_stable=1
+  if [ -n "${BASH_REMATCH[4]:-}" ]; then a_stable=0; fi
+  if [ -z "$b" ]; then
+    return 0
+  fi
+  [[ "$b" =~ $ver_re ]] || return 0
+  b_maj=$((10#${BASH_REMATCH[1]}))
+  b_min=$((10#${BASH_REMATCH[2]}))
+  b_pat=$((10#${BASH_REMATCH[3]}))
+  b_stable=1
+  if [ -n "${BASH_REMATCH[4]:-}" ]; then b_stable=0; fi
+  if [ "$a_maj" -ne "$b_maj" ]; then [ "$a_maj" -gt "$b_maj" ]; return; fi
+  if [ "$a_min" -ne "$b_min" ]; then [ "$a_min" -gt "$b_min" ]; return; fi
+  if [ "$a_pat" -ne "$b_pat" ]; then [ "$a_pat" -gt "$b_pat" ]; return; fi
+  [ "$a_stable" -gt "$b_stable" ]
+}
+# Pick the highest-semver runnable node under <root>/<ver>/<bin_subpath>, optionally
+# constrained to versions matching <prefix> (exact match or `<prefix>.*`).
+probe_versioned_node_root() {
+  local root="$1" bin_subpath="$2" prefix="${3:-}"
+  [ -d "$root" ] || return 1
+  local best_dir="" best_ver="" entry ver cand
+  for entry in "$root"/v*; do
+    [ -d "$entry" ] || continue
+    ver="${entry##*/}"
+    if [ -n "$prefix" ] && [ "$ver" != "$prefix" ] && [[ "$ver" != "$prefix".* ]]; then
+      continue
+    fi
+    cand="$entry/$bin_subpath"
+    if is_runnable_node_dir "$cand"; then
+      if semver_gt "$ver" "$best_ver"; then
+        best_ver="$ver"
+        best_dir="$cand"
+      fi
     fi
   done
+  if [ -n "$best_dir" ]; then
+    prepend_node_dir "$best_dir"
+    return 0
+  fi
+  return 1
+}
+probe_nvm_node() {
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  local versions_root="$nvm_dir/versions/node"
+  [ -d "$versions_root" ] || return 1
+
+  # 1. Try resolving $nvm_dir/alias/default without sourcing nvm.sh (up to 5 hops).
+  local alias_re='^v?[0-9]+(\.[0-9]+){0,2}(-[A-Za-z0-9._-]+)?$'
+  local alias_target="" alias_file="$nvm_dir/alias/default" hop=0 line=""
+  while [ "$hop" -lt 5 ] && [ -f "$alias_file" ] && [ -r "$alias_file" ] && [ ! -L "$alias_file" ]; do
+    line=""
+    { IFS= read -r line < "$alias_file"; } 2>/dev/null || [ -n "$line" ] || break
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || break
+    case "$line" in
+      /*|*..*|*[[:space:]]*) alias_target=""; break ;;
+    esac
+    alias_target="$line"
+    if [[ "$alias_target" =~ $alias_re ]]; then
+      break
+    fi
+    alias_file="$nvm_dir/alias/$alias_target"
+    hop=$((hop + 1))
+  done
+  if [[ "$alias_target" =~ $alias_re ]]; then
+    local norm="v${alias_target#v}"
+    if probe_versioned_node_root "$versions_root" "bin" "$norm"; then
+      return 0
+    fi
+  fi
+
+  # 2. Fallback: pick the highest-semver runnable version installed under nvm.
+  probe_versioned_node_root "$versions_root" "bin"
+}
+probe_node_path() {
+  local candidate fnm_root
+  if [ -z "${AGENT_KIT_NO_SYSTEM_NODE_PROBE:-}" ]; then
+    for candidate in /opt/homebrew/bin /usr/local/bin; do
+      if is_runnable_node_dir "$candidate"; then
+        prepend_node_dir "$candidate"
+        return 0
+      fi
+    done
+  fi
+  for candidate in \
+    "${VOLTA_HOME:-$HOME/.volta}/bin" \
+    "${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims" \
+    "${ASDF_DATA_DIR:-$HOME/.asdf}/shims" \
+    "${FNM_DIR:-$HOME/.local/share/fnm}/aliases/default/bin" \
+    "$HOME/Library/Application Support/fnm/aliases/default/bin" \
+    "$HOME/.fnm/aliases/default/bin"; do
+    if is_runnable_node_dir "$candidate"; then
+      prepend_node_dir "$candidate"
+      return 0
+    fi
+  done
+  if probe_nvm_node; then
+    return 0
+  fi
+  for fnm_root in \
+    "${FNM_DIR:-$HOME/.local/share/fnm}/node-versions" \
+    "$HOME/Library/Application Support/fnm/node-versions" \
+    "$HOME/.fnm/node-versions"; do
+    if probe_versioned_node_root "$fnm_root" "installation/bin"; then
+      return 0
+    fi
+  done
+  return 1
+}
+if ! has_runnable_node && [ -z "${AGENT_KIT_NO_PATH_PROBE:-}" ]; then
+  probe_node_path || true
 fi
 if ! has_runnable_node; then
   echo "install: FAILED — node not found on PATH (over non-interactive SSH, run in a login shell or add node to PATH)." >&2
