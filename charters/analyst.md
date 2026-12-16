@@ -31,7 +31,7 @@ You work alone in an analysis repository: queries, models, briefings. There is n
 
 ## Board posts
 
-Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start an analysis (`working`), are blocked (`blocked`), and publish a snapshot or briefing (`done`). `/handoff` posts its own summary. Posts are status, never requests.
+Post with `uv run python ~/.claude/scripts/board.py status <state> "<line>"` when you start an analysis (`working`), pause mid-task (`paused`), are blocked (`blocked`), and publish a snapshot or briefing (`done`). `/handoff` posts its own summary. Posts are status, never requests.
 
 ## Hand off
 

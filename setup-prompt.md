@@ -516,10 +516,10 @@ try {
 const reason =
   role === "cos"
     ? "You coordinated team or PR work since your last Board post. Update your status card before you stop: " +
-      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"State: <headline> | Active: <seats or none> | Next: <next> | Waiting: <owner or none>\"`. " +
+      "`uv run python ~/.claude/scripts/board.py status <working|paused|blocked|done> \"State: <headline> | Active: <seats or none> | Next: <next> | Waiting: <owner or none>\"`. " +
       "This reminder comes at most once an hour."
     : "You did real work since your last Board post. Post one line on where it stands before you stop: " +
-      "`uv run python ~/.claude/scripts/board.py status <working|blocked|done> \"<what changed>\"`. " +
+      "`uv run python ~/.claude/scripts/board.py status <working|paused|blocked|done> \"<what changed>\"`. " +
       "This reminder comes at most once an hour.";
 
 process.stdout.write(

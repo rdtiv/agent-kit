@@ -47,14 +47,14 @@ import {
   resolveCommandExec,
 } from "./machine-registry.mjs";
 
-const STATES = new Set(["working", "blocked", "done", "handoff", "off"]);
-const OPEN_STATES = ["working", "blocked", "done", "handoff"];
+const STATES = new Set(["working", "paused", "blocked", "done", "handoff", "off"]);
+const OPEN_STATES = ["working", "paused", "blocked", "done", "handoff"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HANDOFFS = join(homedir(), "dev", "handoffs");
 
 const USAGE = `Usage: node ~/.claude/scripts/board.mjs checkin [--channel <path>] [--seat <name>] [--runtime <name>] [--dry-run]
-       node ~/.claude/scripts/board.mjs status <working|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--runtime <name>] [--dry-run]
+       node ~/.claude/scripts/board.mjs status <working|paused|blocked|done|handoff|off> "<line>" [--attach <file>] [--channel <path>] [--no-sync] [--seat <name>] [--runtime <name>] [--dry-run]
        node ~/.claude/scripts/board.mjs checkout ["<line>"] [--channel <path>] [--seat <name>] [--runtime <name>] [--if-open] [--dry-run]
        node ~/.claude/scripts/board.mjs fetch-handoff [--channel <path>] [--seat <name>] [--force] [--stdout] [--dry-run]
        node ~/.claude/scripts/board.mjs inbox [--seat <name>] [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json] [--dry-run]

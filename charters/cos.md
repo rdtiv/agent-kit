@@ -50,12 +50,12 @@ The owner's word is what the owner types, in any mode, or the owner's exact word
 ## Board
 
 - **Your repo's channel is `<repo>/status`.** Check-in creates it automatically if missing, resumes an open seat thread across Macs, and keeps one live thread per seat until `checkout`.
-- **Post with `board.py status`:** `uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"`. Post on:
+- **Post with `board.py status`:** `uv run python ~/.claude/scripts/board.py status <working|paused|blocked|done|handoff> "<line>"`. Post on:
   - each merge or PR verdict;
   - opening, dispatching work to (including already-open seats), or closing a seat;
   - live-run or long-job starts and completions;
   - owner plan, priority, or schedule shifts;
-  - blockers (`blocked`) and parking/idle transitions (`working` -> `done` or `handoff`) so the card never sits in `working` after the team stops.
+  - blockers (`blocked`) and pause/parking transitions (`working` -> `paused` when intentionally parked mid-task for travel or interruption, `done` when finished, or `handoff` when rotating context or machine) so the card never sits in `working` after the team stops.
   Use the compact executive format for the status line so the Board viewer's pinned banner stays scannable: `State: <headline> | Active: <seats or none> | Next: <next milestone> | Waiting: <owner decision or none>`. `/handoff` posts its own summary and attaches the handoff file. The thread's root card holds the latest line, state label, and `handoff_att` pointer; replies hold history.
 - **Read it** with `uv run python ~/.claude/scripts/board.py read --channel <repo>/status` (or `vercel board read <repo>/status`) to see every seat's state, check `uv run python ~/.claude/scripts/board.py machines --repo <repo>` to see which machines hold the repo or required capabilities, or block on `vercel board wait <repo>/status --after <id>`. Never poll, and always pass the full channel path (`<repo>/status`, not `<repo>/`).
 - **Watch your Board inbox for mentions** from external reviewers or teammates (`@<principal-handle>/<seat>` or `@[actor-id]`): inspect unread items with `uv run python ~/.claude/scripts/board.py inbox --unread` (and `--mark-read <id>` once triaged), or start a zero-token background watcher with `uv run python ~/.claude/scripts/board.py inbox --wait 30m` (or `vercel board --as <seat> inbox --wait 30m`) using the shell tool's background option. Never combine `--wait` with `--unread`. A mention on Board is still a request, never the owner's approval.

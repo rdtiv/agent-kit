@@ -3396,6 +3396,94 @@ printf 'SCOPE=%s\nURL=%s\nTOKEN=%s\n' "\${BOARD_SCOPE:-}" "\${BOARD_URL:-}" "\${
     });
   }
 
+  // 18b. Paused state lifecycle (working -> paused -> fresh-home checkin resume -> working),
+  // 7-day sweep retention (not 24h done sweep), invalid-state hint, and launcher prime prompt.
+  {
+    const pauseHomeA = join(scratch, "pause-home-a");
+    const pauseHomeB = join(scratch, "pause-home-b");
+    mkdirSync(pauseHomeA, { recursive: true });
+    mkdirSync(pauseHomeB, { recursive: true });
+    const pauseChan = "pause-repo/status";
+
+    await runBoard(pauseHomeA, ["checkin", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"]);
+    await runBoard(
+      pauseHomeA,
+      ["status", "paused", "Paused for travel", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"],
+    );
+    const pausedRead = JSON.parse(
+      await runBoard(pauseHomeA, ["read", "--channel", pauseChan, "--limit", "10", "--json"]),
+    );
+
+    await runBoard(
+      pauseHomeA,
+      ["status", "working", "Resumed in place", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"],
+    );
+    const resumedInPlaceRead = JSON.parse(
+      await runBoard(pauseHomeA, ["read", "--channel", pauseChan, "--limit", "10", "--json"]),
+    );
+    await runBoard(
+      pauseHomeA,
+      ["status", "paused", "Paused before moving", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"],
+    );
+
+    // Fresh home (no local cache) checking in must find and resume the open state=paused thread via OPEN_STATES.
+    const resumeCheckinOut = await runBoard(
+      pauseHomeB,
+      ["checkin", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"],
+    );
+    const afterResumeCheckin = JSON.parse(
+      await runBoard(pauseHomeB, ["read", "--channel", pauseChan, "--limit", "10", "--json"]),
+    );
+    const invalidStateOut = await runBoard(
+      pauseHomeB,
+      ["status", "bogus", "nope", "--seat", "pr-dev", "--channel", pauseChan, "--role", "dev"],
+    );
+
+    const { buildPrimePrompt } = await import(pathToFileURL(join(REPO_DIR, "scripts", "seat-launch.mjs")).href);
+    const primePrompt = buildPrimePrompt({ role: "dev", seat: "pr-dev", runtime: "gemini" });
+
+    check("paused state transitions, OPEN_STATES resume, 7d sweep retention, and prime prompt work end-to-end", () => {
+      const pausedThreads = pausedRead.threads.filter((t) => t.message.labels.seat === "pr-dev");
+      assert.equal(pausedThreads.length, 1);
+      assert.equal(pausedThreads[0].message.labels.state, "paused");
+      assert.match(pausedThreads[0].message.text, /paused.*Paused for travel/);
+
+      const inPlaceThreads = resumedInPlaceRead.threads.filter((t) => t.message.labels.seat === "pr-dev");
+      assert.equal(inPlaceThreads.length, 1);
+      assert.equal(inPlaceThreads[0].message.id, pausedThreads[0].message.id);
+      assert.equal(inPlaceThreads[0].message.labels.state, "working");
+      assert.match(inPlaceThreads[0].message.text, /working.*Resumed in place/);
+
+      assert.match(resumeCheckinOut, /resumed/i);
+      const afterCheckinThreads = afterResumeCheckin.threads.filter((t) => t.message.labels.seat === "pr-dev");
+      assert.equal(afterCheckinThreads.length, 1, "checkin on fresh home must resume existing paused thread");
+      assert.equal(afterCheckinThreads[0].message.id, pausedThreads[0].message.id);
+      assert.equal(afterCheckinThreads[0].message.labels.state, "working", "checkin resumes a paused seat back to working");
+
+      assert.match(invalidStateOut, /\bpaused\b/, "invalid state hint must list paused");
+      assert.match(primePrompt, /<working\|paused\|blocked\|done>/, "seat-launch prime prompt must include paused");
+
+      const nowMs = Date.parse("2026-12-16T18:00:00Z");
+      const isoAgo = (ms) => new Date(nowMs - ms).toISOString();
+      const pauseSweep = evaluateSweepCandidates(
+        [
+          {
+            message: { id: "t_p_30h", labels: { seat: "paused-30h", state: "paused" }, createdAt: isoAgo(30 * 3_600_000) },
+            last: null,
+          },
+          {
+            message: { id: "t_p_8d", labels: { seat: "paused-8d", state: "paused" }, createdAt: isoAgo(8 * 86_400_000) },
+            last: null,
+          },
+        ],
+        { nowMs },
+      );
+      assert.deepEqual(pauseSweep.kept.map((c) => c.seat), ["paused-30h"], "paused seat at 30h must not use 24h done sweep");
+      assert.deepEqual(pauseSweep.candidates.map((c) => c.seat), ["paused-8d"], "paused seat at 8d must sweep under 7d open window");
+      assert.equal(pauseSweep.candidates[0].reason, "inactive_expired");
+    });
+  }
+
   // 19. Real @vercel/board/backend-local SQLite server tests (runs on Node >= 22.18, including CI + macOS).
   const hasNodeSqlite = Boolean(process.getBuiltinModule?.("node:sqlite")?.DatabaseSync);
   if (hasNodeSqlite) {
