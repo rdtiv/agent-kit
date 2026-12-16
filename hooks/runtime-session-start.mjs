@@ -2,18 +2,22 @@
 // SessionStart hook for non-Claude interactive runtimes (Antigravity `agy` and Grok Build `grok`).
 //
 // Installed globally into:
-//   - ~/.gemini/config/hooks.json (Antigravity CLI)
-//   - ~/.grok/hooks/agent-kit.json (Grok Build CLI)
+//   - ~/.gemini/config/hooks.json (Antigravity CLI; verified 2026-12-15:
+//     https://antigravity.google/docs/hooks/ — hooks in ~/.gemini/antigravity-cli/settings.json are ignored)
+//   - ~/.grok/hooks/agent-kit.json (Grok Build CLI; verified 2026-12-15:
+//     https://docs.grok.com/build/features/hooks)
 //
 // Behavior:
 //   - Silent no-op when AGENT_KIT_SEAT is not set (never disturbs ad-hoc non-seat sessions).
-//   - Re-checks the seat in on Vercel Board (e.g. after `/new` or `/clear` resets), skipping a
-//     duplicate checkin within 30s of `seat-launch.mjs` pre-launch checkin (`AGENT_KIT_CHECKIN_AT`).
+//   - Skips duplicate Board check-in whenever the launch's tracked thread file
+//     (`AGENT_KIT_THREAD_FILE`) is still open for the same `AGENT_KIT_LAUNCH_ID` (so slow CLI
+//     startup or first-run folder trust prompts never emit a second "checked in" reply).
+//     Re-checks in if the thread file was closed/removed or pre-launch checkin did not record one.
 //   - For Antigravity CLI, returns `injectSteps` with a compact systemMessage naming the active
 //     seat, role, charter path, and Board status command so resets preserve seat identity.
 //   - Always fail-open (exits 0 on any error).
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -86,8 +90,12 @@ if (!seat || !VALID_SEAT.test(seat)) quiet();
 
 const rawRole = String(process.env.AGENT_KIT_ROLE || "").trim().toLowerCase();
 const role = VALID_ROLE.test(rawRole) ? rawRole : "session";
-const rawLaunchId = String(process.env.AGENT_KIT_LAUNCH_ID || "").trim();
-const launchId = VALID_LAUNCH_ID.test(rawLaunchId) ? rawLaunchId : "";
+const hasLaunchIdEnv = Object.prototype.hasOwnProperty.call(process.env, "AGENT_KIT_LAUNCH_ID");
+const rawLaunchId = hasLaunchIdEnv ? String(process.env.AGENT_KIT_LAUNCH_ID).trim() : "";
+// Distinguish absent from present-but-invalid (including empty/whitespace-only):
+// skip Board writes on invalid launch IDs while still emitting Antigravity injectSteps.
+const invalidLaunchId = hasLaunchIdEnv && !VALID_LAUNCH_ID.test(rawLaunchId);
+const launchId = hasLaunchIdEnv && !invalidLaunchId ? rawLaunchId : "";
 const noBoard = process.env.AGENT_KIT_NO_BOARD === "1";
 
 const normalizedEnvRuntime = normalizeRuntime(process.env.AGENT_KIT_RUNTIME);
@@ -114,18 +122,43 @@ function resolveCwd() {
   return process.cwd();
 }
 
+function localDayKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function isCurrentLaunchThreadOpen(threadFilePath, expectedLaunchId) {
+  if (!threadFilePath || !expectedLaunchId || !existsSync(threadFilePath)) return false;
+  try {
+    const st = statSync(threadFilePath);
+    if (!st.isFile()) return false;
+    // Allow next-day check-in rollover for long-lived overnight seats.
+    if (localDayKey(st.mtime) !== localDayKey(new Date())) return false;
+    const parsed = JSON.parse(readFileSync(threadFilePath, "utf8"));
+    if (!parsed || typeof parsed !== "object") return false;
+    if (typeof parsed.thread !== "string" || !parsed.thread.trim()) return false;
+    if (parsed.launchId !== expectedLaunchId) return false;
+    const stateNorm = String(parsed.state || "").trim().toLowerCase();
+    const closedNorm = String(parsed.closed ?? "").trim().toLowerCase();
+    if (closedNorm === "true" || stateNorm === "off" || stateNorm === "closed") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const home = homedir();
 const boardScript = process.env.AGENT_KIT_BOARD_MJS || join(home, ".claude", "scripts", "board.mjs");
 const lastCheckinMs = Number(process.env.AGENT_KIT_CHECKIN_AT || "0");
 const trackedThreadFile = String(process.env.AGENT_KIT_THREAD_FILE || "").trim();
-const threadStillOpen = !trackedThreadFile || existsSync(trackedThreadFile);
-const recentLaunchCheckin =
-  Number.isFinite(lastCheckinMs) &&
-  lastCheckinMs > 0 &&
-  Date.now() - lastCheckinMs < DEDUPE_MS &&
-  threadStillOpen;
+const alreadyCheckedIn =
+  trackedThreadFile && launchId
+    ? isCurrentLaunchThreadOpen(trackedThreadFile, launchId)
+    : (!trackedThreadFile || existsSync(trackedThreadFile)) &&
+      Number.isFinite(lastCheckinMs) &&
+      lastCheckinMs > 0 &&
+      Date.now() - lastCheckinMs < DEDUPE_MS;
 
-if (!noBoard && !recentLaunchCheckin && existsSync(boardScript)) {
+if (!noBoard && !invalidLaunchId && !alreadyCheckedIn && existsSync(boardScript)) {
   const args = [
     boardScript,
     "checkin",

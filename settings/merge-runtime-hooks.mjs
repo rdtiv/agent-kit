@@ -3,8 +3,17 @@
 //   - Antigravity CLI (`agy`): merges the `"agent-kit"` entry into ~/.gemini/config/hooks.json
 //     using Antigravity's direct SessionStart handler array schema while preserving all
 //     operator-defined hook entries untouched.
+//     Verified 2026-12-15 against first-party docs:
+//       - https://antigravity.google/docs/hooks/ (global hooks live at ~/.gemini/config/hooks.json;
+//         hooks in ~/.gemini/antigravity-cli/settings.json are explicitly NOT loaded)
+//       - https://antigravity.google/docs/settings (~/.gemini/antigravity-cli/settings.json is
+//         CLI preferences only)
+//       - Antigravity exposes six events (SessionStart, PreToolUse, PostToolUse, PreInvocation,
+//         PostInvocation, Stop) and has NO SessionEnd event (`Stop` fires per turn). Checkout on
+//         exit is therefore handled by `seat-launch.mjs` (and `board.py sweep` for hard-killed panes).
 //   - Grok Build CLI (`grok`): writes the dedicated ~/.grok/hooks/agent-kit.json file
 //     (Grok loads ~/.grok/hooks/*.json, so other hook files remain untouched).
+//     Verified 2026-12-15: https://docs.grok.com/build/features/hooks
 //
 // Refuses to overwrite invalid/non-object JSON, symlinks (including dangling symlinks),
 // symlinked parent directories under $HOME, or non-regular files.

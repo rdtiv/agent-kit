@@ -18,6 +18,7 @@
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
 import {
   accessSync,
@@ -683,7 +684,66 @@ function runBoardCheckout(plan, childEnv, launchId) {
   }
 }
 
-function launchNonClaudeInteractive(plan) {
+function startLauncherLivenessServer(launchId) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const server = createServer((socket) => {
+      socket.on("error", () => {});
+      try {
+        socket.end(`${launchId}\n`);
+      } catch {
+        socket.destroy();
+      }
+    });
+    const close = () => {
+      try {
+        server.close();
+      } catch {
+        // Already closed.
+      }
+    };
+    server.on("error", () => {
+      if (settled) return;
+      settled = true;
+      close();
+      resolvePromise({ port: null, close: () => {} });
+    });
+    try {
+      server.listen({ host: "127.0.0.1", port: 0 }, () => {
+        if (settled) return;
+        settled = true;
+        server.unref();
+        const addr = server.address();
+        const port = addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : null;
+        resolvePromise({ port, close });
+      });
+    } catch {
+      if (!settled) {
+        settled = true;
+        close();
+        resolvePromise({ port: null, close: () => {} });
+      }
+    }
+  });
+}
+
+function captureProcessStartStamp(pid) {
+  try {
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1_000,
+    });
+    if (res.status === 0 && typeof res.stdout === "string") {
+      return res.stdout.trim();
+    }
+  } catch {
+    // Non-fatal fallback.
+  }
+  return "";
+}
+
+async function launchNonClaudeInteractive(plan) {
   const resolvedBin = resolveExecutable(plan.bin, process.env);
   if (!resolvedBin) {
     const toolLabel = plan.runtime === "gemini" ? "Antigravity CLI (`agy`)" : "Grok Build CLI (`grok`)";
@@ -692,9 +752,27 @@ function launchNonClaudeInteractive(plan) {
   }
 
   const launchId = randomUUID().replace(/-/g, "").slice(0, 12);
-  const childEnv = { ...process.env, ...plan.env, AGENT_KIT_LAUNCH_ID: launchId };
+  // OS-lifetime loopback liveness server: kernel tears down the socket immediately on SIGKILL,
+  // avoiding stale lockfiles, PID-reuse races, and read-only tmpdir failures.
+  const liveness = await startLauncherLivenessServer(launchId);
+  const startStamp = liveness.port ? "" : captureProcessStartStamp(process.pid);
+
+  const childEnv = {
+    ...process.env,
+    ...plan.env,
+    AGENT_KIT_LAUNCH_ID: launchId,
+    AGENT_KIT_LAUNCHER_PID: String(process.pid),
+  };
   delete childEnv.AGENT_KIT_CHECKIN_AT;
   delete childEnv.AGENT_KIT_THREAD_FILE;
+  delete childEnv.AGENT_KIT_LAUNCHER_LOCK;
+  delete childEnv.AGENT_KIT_LAUNCHER_PORT;
+  delete childEnv.AGENT_KIT_LAUNCHER_START;
+  if (liveness.port) {
+    childEnv.AGENT_KIT_LAUNCHER_PORT = String(liveness.port);
+  } else if (startStamp) {
+    childEnv.AGENT_KIT_LAUNCHER_START = startStamp;
+  }
 
   let child = null;
   let pendingSignal = null;
@@ -738,6 +816,7 @@ function launchNonClaudeInteractive(plan) {
   if (pendingSignal) {
     cleanupListeners();
     runBoardCheckout(plan, childEnv, launchId);
+    liveness.close();
     process.exit(exitCodeForSignal(pendingSignal));
   }
 
@@ -753,6 +832,7 @@ function launchNonClaudeInteractive(plan) {
     finished = true;
     cleanupListeners();
     runBoardCheckout(plan, childEnv, launchId);
+    liveness.close();
     if (err.code === "ENOENT") {
       const toolLabel = plan.runtime === "gemini" ? "Antigravity CLI (`agy`)" : "Grok Build CLI (`grok`)";
       console.error(`seat-launch: "${plan.bin}" was not found on PATH. Install ${toolLabel} first.`);
@@ -767,6 +847,7 @@ function launchNonClaudeInteractive(plan) {
     finished = true;
     cleanupListeners();
     runBoardCheckout(plan, childEnv, launchId);
+    liveness.close();
     if (signal) {
       console.error(`seat-launch: ${plan.bin} terminated by signal ${signal}`);
       process.exit(exitCodeForSignal(signal));
@@ -775,7 +856,7 @@ function launchNonClaudeInteractive(plan) {
   });
 }
 
-function main() {
+async function main() {
   let plan;
   try {
     plan = buildLaunchPlan(process.argv.slice(2));
@@ -807,7 +888,7 @@ function main() {
   }
 
   if (plan.runtime !== "claude") {
-    launchNonClaudeInteractive(plan);
+    await launchNonClaudeInteractive(plan);
     return;
   }
 
@@ -818,6 +899,10 @@ function main() {
   delete claudeEnv.AGENT_KIT_RUNTIME;
   delete claudeEnv.AGENT_KIT_CHECKIN_AT;
   delete claudeEnv.AGENT_KIT_LAUNCH_ID;
+  delete claudeEnv.AGENT_KIT_LAUNCHER_PID;
+  delete claudeEnv.AGENT_KIT_LAUNCHER_PORT;
+  delete claudeEnv.AGENT_KIT_LAUNCHER_START;
+  delete claudeEnv.AGENT_KIT_LAUNCHER_LOCK;
   delete claudeEnv.AGENT_KIT_THREAD_FILE;
 
   const res = spawnSync(plan.bin, plan.args, {

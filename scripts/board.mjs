@@ -1433,6 +1433,13 @@ async function cmdCheckin(ctx) {
     if (!scan) openThreads = earlier;
   }
 
+  const isLabelConflict = (err) => {
+    const code = err?.code || "";
+    const status = err?.status;
+    return status === 409 || code === "label_conflict" || /label_conflict|409/i.test(errMsg(err));
+  };
+
+  let createFresh = false;
   if (openThreads.length === 0 && earlier.length > 0) {
     try {
       const msg = await rollOverToFreshCard(client, channel, seat, me, earlier, scan, {
@@ -1466,6 +1473,51 @@ async function cmdCheckin(ctx) {
     threadId = primary.id;
     action = "resumed";
     const prevLabels = primary.labels || {};
+    const dups = openThreads.slice(1);
+    const prevClosedNorm = String(prevLabels.closed || "").trim().toLowerCase();
+    const prevStateNorm = String(prevLabels.state || "").trim().toLowerCase();
+
+    // Same-day guarded hook re-checkin (e.g. local thread cache went missing or was wiped after
+    // pre-launch checkin already opened the card): repair local threadFile without emitting a
+    // duplicate "checked in" reply or overwriting active state (such as `blocked` or `done`).
+    if (
+      opts.expectLaunchSupplied &&
+      expectLaunch &&
+      !startedBeforeToday(primary) &&
+      dups.length === 0 &&
+      prevLabels.launch_id === expectLaunch &&
+      prevClosedNorm !== "true" &&
+      prevStateNorm !== "off" &&
+      prevStateNorm !== "closed"
+    ) {
+      const recordedRuntime =
+        runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
+      writeThreadFile(tf, {
+        channel,
+        thread: threadId,
+        at: stamp,
+        role,
+        machine,
+        state: prevLabels.state || "working",
+        ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
+        launchId: expectLaunch,
+      });
+      if (opts.json) {
+        emitJson({
+          ok: true,
+          seat,
+          channel,
+          thread: threadId,
+          threadFile: tf,
+          action: "already_open",
+          launchId: expectLaunch,
+        });
+        return;
+      }
+      console.log(`board: ${seat} already checked in on ${channel} (${threadId}); refreshed local cache`);
+      return;
+    }
+
     const labelSet = {};
     const labelUnset = [];
     if (prevLabels.state !== "working") labelSet.state = "working";
@@ -1482,7 +1534,6 @@ async function cmdCheckin(ctx) {
     }
 
     // Preserve any newer handoff from duplicate open threads BEFORE superseding them.
-    const dups = openThreads.slice(1);
     let canCloseDups = true;
     if (dups.length > 0) {
       const [primaryScan, dupScan] = await Promise.all([
@@ -1502,69 +1553,114 @@ async function cmdCheckin(ctx) {
       }
     }
 
-    // Write primary labels FIRST and verify success before closing any duplicate thread
-    // so a carried-forward handoff pointer is never lost if primary labeling fails.
+    // Write primary labels FIRST with a closed/owner precondition and verify success before
+    // replying, editing, or closing duplicates so a concurrent checkout cannot leave us writing
+    // `state=working` onto a freshly closed thread.
     let labelOk = true;
     if (Object.keys(labelSet).length > 0 || labelUnset.length > 0) {
       try {
-        const labelPatch = {};
+        const labelPatch = {
+          if: {
+            closed: prevLabels.closed ?? null,
+            launch_id: prevLabels.launch_id ?? null,
+          },
+        };
         if (Object.keys(labelSet).length > 0) labelPatch.set = labelSet;
         if (labelUnset.length > 0) labelPatch.unset = labelUnset;
         await client.label(threadId, labelPatch);
       } catch (err) {
-        labelOk = false;
-        canCloseDups = false;
-        if (!opts.json) console.log(`board: resumed with warning: ${errMsg(err)}`);
+        if (isLabelConflict(err)) {
+          let reReadLabels = null;
+          try {
+            const latest = await b.thread(threadId);
+            reReadLabels = latest?.message?.labels || null;
+          } catch {
+            // Leave reReadLabels null so we fail closed below without mutating another owner's card.
+          }
+          const latestClosed =
+            reReadLabels !== null &&
+            (String(reReadLabels.closed || "").trim().toLowerCase() === "true" ||
+              ["off", "closed"].includes(String(reReadLabels.state || "").trim().toLowerCase()));
+          if (latestClosed) {
+            threadId = null;
+            action = "created";
+            createFresh = true;
+          } else {
+            const currentOwner = reReadLabels?.launch_id || "another session";
+            if (opts.json) {
+              emitJson({
+                ok: false,
+                skipped: true,
+                error: `open thread modified or reclaimed concurrently (${currentOwner})`,
+              });
+            } else {
+              console.log(
+                `board: ${seat} thread ${threadId} modified or reclaimed concurrently; skipping check-in`,
+              );
+            }
+            return;
+          }
+        } else {
+          labelOk = false;
+          canCloseDups = false;
+          if (!opts.json) console.log(`board: resumed with warning: ${errMsg(err)}`);
+        }
       }
     }
 
-    const ops = [
-      client.reply(threadId, { text: `[${seat}] checked in on ${machine}` }),
-      client.edit(threadId, text),
-    ];
-    // Close extra stale open duplicates only after primary handoff carry-forward succeeded.
-    if (canCloseDups) {
-      for (const dup of dups) {
-        ops.push(
-          client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
-          client.edit(dup.message.id, cardText(seat, "off", "superseded by new check-in", me)),
-        );
+    if (!createFresh) {
+      const ops = [
+        client.reply(threadId, { text: `[${seat}] checked in on ${machine}` }),
+        client.edit(threadId, text),
+      ];
+      // Close extra stale open duplicates only after primary handoff carry-forward succeeded.
+      if (canCloseDups) {
+        for (const dup of dups) {
+          ops.push(
+            client.label(dup.message.id, { set: { state: "off", closed: "true" } }),
+            client.edit(dup.message.id, cardText(seat, "off", "superseded by new check-in", me)),
+          );
+        }
       }
-    }
-    const results = await Promise.allSettled(ops);
-    const failed = results.find((r) => r.status === "rejected");
-    if (failed && !opts.json) {
-      console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
-    }
-    const recordedState = labelOk ? "working" : prevLabels.state || "working";
-    const recordedRuntime =
-      runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
-    const recordedLaunchId = labelOk ? launchId : prevLabels.launch_id || null;
-    writeThreadFile(tf, {
-      channel,
-      thread: threadId,
-      at: stamp,
-      role,
-      machine,
-      state: recordedState,
-      ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
-      ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
-    });
-    if (opts.json) {
-      emitJson({
-        ok: labelOk,
-        seat,
+      const results = await Promise.allSettled(ops);
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed && !opts.json) {
+        console.log(`board: resumed with warning: ${errMsg(failed.reason)}`);
+      }
+      const recordedState = labelOk ? "working" : prevLabels.state || "working";
+      const recordedRuntime =
+        runtimeLabel || (runtime === "claude" ? null : normalizeRuntime(prevLabels.runtime));
+      const recordedLaunchId = labelOk ? launchId : prevLabels.launch_id || null;
+      writeThreadFile(tf, {
         channel,
         thread: threadId,
-        threadFile: tf,
-        action,
+        at: stamp,
+        role,
+        machine,
+        state: recordedState,
+        ...(recordedRuntime && recordedRuntime !== "claude" ? { runtime: recordedRuntime } : {}),
         ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
-        ...(labelOk ? {} : { error: "could not update primary labels" }),
       });
-      return;
+      if (opts.json) {
+        emitJson({
+          ok: labelOk,
+          seat,
+          channel,
+          thread: threadId,
+          threadFile: tf,
+          action,
+          ...(recordedLaunchId ? { launchId: recordedLaunchId } : {}),
+          ...(labelOk ? {} : { error: "could not update primary labels" }),
+        });
+        return;
+      }
+      console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
     }
-    console.log(`board: ${seat} checked in on ${channel} (resumed ${threadId})`);
   } else {
+    createFresh = true;
+  }
+
+  if (createFresh) {
     try {
       const msg = await client.post(channel, {
         text,
@@ -2007,6 +2103,7 @@ async function cmdCheckout(ctx) {
   const expectLaunch = explicitExpect || (!opts.launchId ? envLaunchId : null);
   let extraOpen = [];
   let otherOpenCount = 0;
+  let primaryPrevClosed = null;
   const closedThreadIds = new Set();
   const lookup = await findOpenSeatThreads(b, home, seat);
   if (lookup.ok) {
@@ -2020,6 +2117,7 @@ async function cmdCheckout(ctx) {
         return;
       }
       threadId = owned[0].message.id;
+      primaryPrevClosed = owned[0].message.labels?.closed ?? null;
       extraOpen = owned.slice(1);
     } else {
       const liveMatch = threadId ? lookup.threads.find((t) => t.message.id === threadId) : null;
@@ -2050,7 +2148,68 @@ async function cmdCheckout(ctx) {
     return;
   }
 
-  if (threadId) {
+  if (threadId && expectLaunch) {
+    // Atomic CAS on launch_id + closed before posting any reply or editing the card,
+    // preventing concurrent checkouts from posting duplicate replies and preventing a
+    // stale launch from closing a card reclaimed by a newer launch.
+    const isConflict = (err) => {
+      const code = err?.code || "";
+      const status = err?.status;
+      return status === 409 || code === "label_conflict" || /label_conflict|409/i.test(errMsg(err));
+    };
+    try {
+      await client.label(threadId, {
+        if: { launch_id: expectLaunch, closed: primaryPrevClosed },
+        set: { state: "off", closed: "true" },
+      });
+    } catch (err) {
+      if (isConflict(err)) {
+        console.log(
+          `board: ${seat} thread ${threadId} already closed or reclaimed by another session; skipping checkout`,
+        );
+        return;
+      }
+      console.log(
+        `board: check-out incomplete: could not close thread label (${errMsg(err)}); keeping local state`,
+      );
+      return;
+    }
+    closedThreadIds.add(threadId);
+
+    const postOps = [
+      client.reply(threadId, { text: `[${seat}] ${line} · ${stamp}` }),
+      client.edit(threadId, card),
+    ];
+    const [replyRes, editRes] = await Promise.allSettled(postOps);
+    if (editRes.status === "rejected") {
+      console.log(`board: could not update the card: ${errMsg(editRes.reason)}`);
+    }
+    if (replyRes.status === "rejected") {
+      console.log(`board: check-out closed the thread, but the reply failed: ${errMsg(replyRes.reason)}`);
+    }
+
+    for (const dup of extraOpen) {
+      const dupPrevClosed = dup.message.labels?.closed ?? null;
+      try {
+        await client.label(dup.message.id, {
+          if: { launch_id: expectLaunch, closed: dupPrevClosed },
+          set: { state: "off", closed: "true" },
+        });
+        closedThreadIds.add(dup.message.id);
+        try {
+          await client.edit(dup.message.id, card);
+        } catch (editErr) {
+          console.log(`board: could not update duplicate card: ${errMsg(editErr)}`);
+        }
+      } catch (dupErr) {
+        if (isConflict(dupErr)) continue;
+        console.log(
+          `board: check-out incomplete: could not close duplicate thread label (${errMsg(dupErr)}); keeping local state`,
+        );
+        return;
+      }
+    }
+  } else if (threadId) {
     const ops = [
       client.reply(threadId, { text: `[${seat}] ${line} · ${stamp}` }),
       client.edit(threadId, card),

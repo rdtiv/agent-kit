@@ -22,12 +22,35 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, "..");
+
+function cleanSeatEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const k of [
+    "AGENT_KIT_SEAT",
+    "AGENT_KIT_ROLE",
+    "AGENT_KIT_RUNTIME",
+    "AGENT_KIT_LAUNCH_ID",
+    "AGENT_KIT_LAUNCHER_PID",
+    "AGENT_KIT_LAUNCHER_PORT",
+    "AGENT_KIT_LAUNCHER_START",
+    "AGENT_KIT_LAUNCHER_LOCK",
+    "AGENT_KIT_CHECKIN_AT",
+    "AGENT_KIT_THREAD_FILE",
+    "AGENT_KIT_NO_BOARD",
+    "GROK_HOOK_EVENT",
+    "GROK_WORKSPACE_ROOT",
+  ]) {
+    delete env[k];
+  }
+  return { ...env, ...overrides };
+}
 const BOARD_MJS = join(REPO_DIR, "scripts", "board.mjs");
 const MACHINE_REG_MJS = join(REPO_DIR, "scripts", "machine-registry.mjs");
 
@@ -2027,8 +2050,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
       [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
       {
         cwd: rtRepo,
-        env: {
-          ...process.env,
+        env: cleanSeatEnv({
           HOME: rtHome,
           BOARD_URL: boardUrl,
           BOARD_TOKEN: "test-token",
@@ -2038,14 +2060,13 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
           AGENT_KIT_RUNTIME: "grok",
           AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
           GROK_HOOK_EVENT: "SessionStart",
-        },
+        }),
       },
     );
     const rGrokOpen = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
     await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
       cwd: rtRepo,
-      env: {
-        ...process.env,
+      env: cleanSeatEnv({
         HOME: rtHome,
         BOARD_URL: boardUrl,
         BOARD_TOKEN: "test-token",
@@ -2054,7 +2075,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
         AGENT_KIT_ROLE: "dev",
         AGENT_KIT_RUNTIME: "grok",
         GROK_HOOK_EVENT: "SessionEnd",
-      },
+      }),
     });
     const rGrokClosed = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "10", "--json"]));
 
@@ -2229,8 +2250,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
     assert.ok(existsSync(quickThreadFile), "precondition: threadFile exists before /new");
     await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
       cwd: rtRepo,
-      env: {
-        ...process.env,
+      env: cleanSeatEnv({
         HOME: rtHome,
         BOARD_URL: boardUrl,
         BOARD_TOKEN: "test-token",
@@ -2240,13 +2260,12 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
         AGENT_KIT_RUNTIME: "grok",
         AGENT_KIT_LAUNCH_ID: "launchB222",
         GROK_HOOK_EVENT: "SessionEnd",
-      },
+      }),
     });
     const threadFileGoneAfterEnd = !existsSync(quickThreadFile);
     await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
       cwd: rtRepo,
-      env: {
-        ...process.env,
+      env: cleanSeatEnv({
         HOME: rtHome,
         BOARD_URL: boardUrl,
         BOARD_TOKEN: "test-token",
@@ -2258,7 +2277,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
         AGENT_KIT_CHECKIN_AT: String(Date.now()),
         AGENT_KIT_THREAD_FILE: quickThreadFile,
         GROK_HOOK_EVENT: "SessionStart",
-      },
+      }),
     });
     const rAfterQuickNew = JSON.parse(await runBoard(rtHome, ["read", "--channel", rtChan, "--limit", "20", "--json"]));
 
@@ -2624,6 +2643,563 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nLAUNCH_ID=%s\nTHREAD_FILE=%s\nARG1=%s\n' "
 
       assert.equal(claudeTfSurvived, true, "launch A checkout must not delete newer Claude thread file");
       assert.equal(claudeHandoffSurvived, true, "launch A checkout must not archive newer Claude handoff");
+    });
+
+    // 18d. End-to-end runtime hook lifecycle & dedupe:
+    // (a) Live `seat-launch --runtime grok`:
+    //     - slow Grok SessionStart (>30s) skips duplicate "checked in" reply
+    //     - live SessionEnd leaves local threadFile intact and emits zero checkout reply
+    //     - post-/clear SessionStart still skips duplicate check-in
+    //     - missing local threadFile while remote card is active (`state=blocked`) repairs local
+    //       cache via same-day guarded checkin without posting "checked in" or overwriting state
+    //     - seat-launch exit owns the single "session closed" reply, archives handoff, closes port
+    // (b) Antigravity slow trust prompt (>30s) skips duplicate checkin while emitting injectSteps;
+    //     overnight mtime rolls over; remote+local closure (`state=off`/`closed=true`) creates one
+    //     fresh open root; invalid/whitespace AGENT_KIT_LAUNCH_ID skips Board writes while keeping
+    //     injectSteps intact.
+    // (c) Killed-launcher recovery: dead loopback port, unrelated live port, and unrelated live PID
+    //     (wrong start stamp) all recover remote thread even with missing local threadFile;
+    //     malformed AND whitespace-only AGENT_KIT_LAUNCH_ID fail closed; second SessionEnd is no-op.
+    // (d) Bidirectional atomic CAS races (`mock.setOnBeforeLabel`):
+    //     - checkout race: launch B reclaims card before A's checkout label write -> A skips cleanly
+    //     - checkin race: launch A closes card before B's takeover label write -> B opens fresh card
+    const dedupeHandoffDir = join(rtHome, "dev", "handoffs", "rt-mock-repo");
+    mkdirSync(dedupeHandoffDir, { recursive: true });
+    const dedupeHandoff = join(dedupeHandoffDir, "rm-grok-dedupe.md");
+    writeFileSync(dedupeHandoff, "# Grok dedupe handoff\n");
+    const dedupeProbeLog = join(scratch, "rt-mock-grok-probe.log");
+    const fakeGrokLifecycle = join(scratch, "rt-mock-grok-lifecycle.sh");
+    writeFileSync(
+      fakeGrokLifecycle,
+      `#!/usr/bin/env bash
+set -euo pipefail
+# Simulate Grok taking >30s to fire SessionStart after seat-launch pre-checkin.
+AGENT_KIT_CHECKIN_AT="$((AGENT_KIT_CHECKIN_AT - 120000))" GROK_HOOK_EVENT="SessionStart" \
+  "$NODE_BIN" "$START_HOOK"
+# Simulate Grok firing SessionEnd (e.g. /clear or pre-exit) while seat-launch is still alive.
+GROK_HOOK_EVENT="SessionEnd" "$NODE_BIN" "$END_HOOK"
+[ -f "$AGENT_KIT_THREAD_FILE" ] || { echo "FAIL: threadFile vanished after live SessionEnd"; exit 11; }
+[ -n "\${AGENT_KIT_LAUNCHER_PORT:-}" ] || { echo "FAIL: launcher port missing"; exit 12; }
+# Simulate post-/clear second SessionStart inside the same live pane.
+AGENT_KIT_CHECKIN_AT="$((AGENT_KIT_CHECKIN_AT - 180000))" GROK_HOOK_EVENT="SessionStart" \
+  "$NODE_BIN" "$START_HOOK"
+[ -f "$AGENT_KIT_THREAD_FILE" ] || { echo "FAIL: threadFile vanished after /clear SessionStart"; exit 13; }
+# Move remote card to state=blocked, then wipe local threadFile and re-run SessionStart:
+# must repair local cache WITHOUT posting "checked in" or overwriting blocked -> working.
+"$NODE_BIN" "$AGENT_KIT_BOARD_MJS" status blocked "waiting on owner" --seat "$AGENT_KIT_SEAT" --project rt-mock-repo >/dev/null
+rm -f "$AGENT_KIT_THREAD_FILE"
+AGENT_KIT_CHECKIN_AT="$((AGENT_KIT_CHECKIN_AT - 240000))" GROK_HOOK_EVENT="SessionStart" \
+  "$NODE_BIN" "$START_HOOK"
+[ -f "$AGENT_KIT_THREAD_FILE" ] || { echo "FAIL: threadFile not repaired after missing-cache SessionStart"; exit 14; }
+REPAIRED_STATE=$("$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).state || "")' "$AGENT_KIT_THREAD_FILE")
+printf 'PORT=%s\nTF=%s\nREPAIRED_STATE=%s\nSURVIVED=yes\n' "$AGENT_KIT_LAUNCHER_PORT" "$AGENT_KIT_THREAD_FILE" "$REPAIRED_STATE" > "$PROBE_LOG"
+`,
+    );
+    chmodSync(fakeGrokLifecycle, 0o755);
+    await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "scripts", "seat-launch.mjs"), "dev", "rm-grok-dedupe", "--runtime", "grok", "--cwd", rtRepo],
+      {
+        cwd: rtRepo,
+        env: cleanSeatEnv({
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_GROK_BIN: fakeGrokLifecycle,
+          NODE_BIN: process.execPath,
+          START_HOOK: join(REPO_DIR, "hooks", "runtime-session-start.mjs"),
+          END_HOOK: join(REPO_DIR, "hooks", "runtime-session-end.mjs"),
+          PROBE_LOG: dedupeProbeLog,
+        }),
+      },
+    );
+    const probeText = readFileSync(dedupeProbeLog, "utf8");
+    const probePort = Number((/^PORT=(.*)$/m.exec(probeText) || [])[1] || "0");
+    const probeTfPath = (/^TF=(.*)$/m.exec(probeText) || [])[1] || "";
+    const probeRepairedState = (/^REPAIRED_STATE=(.*)$/m.exec(probeText) || [])[1] || "";
+    // Verify launcher loopback port is closed after exit.
+    const launcherPortStillOpen = await new Promise((resolvePromise) => {
+      if (!probePort) return resolvePromise(false);
+      const sock = net.createConnection({ host: "127.0.0.1", port: probePort });
+      sock.setTimeout(150, () => {
+        sock.destroy();
+        resolvePromise(false);
+      });
+      sock.on("connect", () => {
+        sock.destroy();
+        resolvePromise(true);
+      });
+      sock.on("error", () => resolvePromise(false));
+    });
+    const dedupeRoots = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-grok-dedupe" && !m.re,
+    );
+    const dedupeRoot = dedupeRoots[0];
+    const dedupeReplies = dedupeRoot
+      ? [...mock.messages.values()].filter((m) => m.channel === rtChan && m.re === dedupeRoot.id)
+      : [];
+
+    // (b) Antigravity slow trust prompt (>30s stale same-day) skips duplicate checkin;
+    // overnight mtime triggers rollover re-checkin; remote+local closure creates one fresh open
+    // root; malformed/whitespace AGENT_KIT_LAUNCH_ID skips Board writes while keeping injectSteps.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-agy-trust",
+      "--role",
+      "review",
+      "--runtime",
+      "gemini",
+      "--launch-id",
+      "launchT444",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const agyTrustTf = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-agy-trust.json");
+    const agyTrustRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-agy-trust" && !m.re,
+    );
+    const agyRepliesBefore = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.re === agyTrustRoot.id,
+    ).length;
+    const { stdout: agyTrustOut } = await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+      {
+        cwd: rtRepo,
+        env: cleanSeatEnv({
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-agy-trust",
+          AGENT_KIT_ROLE: "review",
+          AGENT_KIT_RUNTIME: "gemini",
+          AGENT_KIT_LAUNCH_ID: "launchT444",
+          AGENT_KIT_CHECKIN_AT: String(Date.now() - 300_000),
+          AGENT_KIT_THREAD_FILE: agyTrustTf,
+        }),
+      },
+    );
+    const agyRepliesAfter = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.re === agyTrustRoot.id,
+    ).length;
+
+    // Backdate threadFile mtime + root createdAt to yesterday -> SessionStart must roll over!
+    const yesterday = new Date(Date.now() - 36 * 3_600_000);
+    utimesSync(agyTrustTf, yesterday, yesterday);
+    agyTrustRoot.createdAt = yesterday.toISOString();
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: cleanSeatEnv({
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-agy-trust",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "gemini",
+        AGENT_KIT_LAUNCH_ID: "launchT444",
+        AGENT_KIT_CHECKIN_AT: String(Date.now() - 36 * 3_600_000),
+        AGENT_KIT_THREAD_FILE: agyTrustTf,
+      }),
+    });
+    const agyRootsAfterOvernight = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-agy-trust" && !m.re,
+    );
+
+    // Remote + local state=off/closed must NOT suppress SessionStart -> creates one fresh open root.
+    const agyOffTf = JSON.parse(readFileSync(agyTrustTf, "utf8"));
+    writeFileSync(agyTrustTf, JSON.stringify({ ...agyOffTf, state: "off" }));
+    const agyFreshRoot = agyRootsAfterOvernight.find((m) => m.labels?.closed !== "true");
+    agyFreshRoot.labels.state = "off";
+    agyFreshRoot.labels.closed = "true";
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-start.mjs")], {
+      cwd: rtRepo,
+      env: cleanSeatEnv({
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-agy-trust",
+        AGENT_KIT_ROLE: "review",
+        AGENT_KIT_RUNTIME: "gemini",
+        AGENT_KIT_LAUNCH_ID: "launchT444",
+        AGENT_KIT_CHECKIN_AT: String(Date.now() - 300_000),
+        AGENT_KIT_THREAD_FILE: agyTrustTf,
+      }),
+    });
+    const agyOpenRootsAfterOff = [...mock.messages.values()].filter(
+      (m) =>
+        m.channel === rtChan &&
+        m.labels?.seat === "rm-agy-trust" &&
+        !m.re &&
+        m.labels?.closed !== "true" &&
+        m.labels?.state !== "off",
+    );
+
+    // Malformed & whitespace-only AGENT_KIT_LAUNCH_ID in runtime-session-start must skip Board
+    // writes while preserving Antigravity injectSteps output.
+    const { stdout: agyBadLaunchOut } = await execFileAsync(
+      process.execPath,
+      [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
+      {
+        cwd: rtRepo,
+        env: cleanSeatEnv({
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-agy-badid",
+          AGENT_KIT_ROLE: "review",
+          AGENT_KIT_RUNTIME: "gemini",
+          AGENT_KIT_LAUNCH_ID: "   ",
+        }),
+      },
+    );
+    const agyBadIdRoots = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-agy-badid" && !m.re,
+    );
+
+    // (c) Killed-launcher recovery + port/PID-reuse immunity + malformed/whitespace fail-closed.
+    // Find an unused loopback port (bind and immediately close) to simulate a SIGKILLed launcher.
+    const deadPort = await new Promise((resolvePromise, rejectPromise) => {
+      const s = net.createServer();
+      s.on("error", rejectPromise);
+      s.listen({ host: "127.0.0.1", port: 0 }, () => {
+        const p = s.address().port;
+        s.close(() => resolvePromise(p));
+      });
+    });
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-dead-launcher",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchD555",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const deadTf = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-dead-launcher.json");
+    rmSync(deadTf, { force: true });
+    // Malformed AND whitespace-only launch IDs must both fail closed.
+    for (const badId of ["bad id!", "   "]) {
+      await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+        cwd: rtRepo,
+        env: cleanSeatEnv({
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-dead-launcher",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_LAUNCH_ID: badId,
+          AGENT_KIT_LAUNCHER_PORT: String(deadPort),
+          GROK_HOOK_EVENT: "SessionEnd",
+        }),
+      });
+    }
+    const deadRootAfterBadId = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-dead-launcher" && !m.re,
+    );
+    const stayedOpenOnBadId = deadRootAfterBadId.labels.closed !== "true";
+    // Valid launch ID with dead launcher port + missing threadFile closes remote thread cleanly.
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: cleanSeatEnv({
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-dead-launcher",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchD555",
+        AGENT_KIT_LAUNCHER_PORT: String(deadPort),
+        AGENT_KIT_THREAD_FILE: deadTf,
+        GROK_HOOK_EVENT: "SessionEnd",
+      }),
+    });
+    const deadRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-dead-launcher" && !m.re,
+    );
+    const deadRepliesAfterFallback = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.re === deadRoot.id,
+    ).length;
+    // Second async SessionEnd after remote closure must be a clean no-op.
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: cleanSeatEnv({
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-dead-launcher",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchD555",
+        AGENT_KIT_LAUNCHER_PORT: String(deadPort),
+        AGENT_KIT_THREAD_FILE: deadTf,
+        GROK_HOOK_EVENT: "SessionEnd",
+      }),
+    });
+    const deadRepliesAfterSecond = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.re === deadRoot.id,
+    ).length;
+
+    // Unrelated live server reusing the port (wrong banner) must NOT suppress fallback checkout.
+    const impostorServer = net.createServer((sock) => sock.end("not-the-launch-id\n"));
+    const impostorPort = await new Promise((resolvePromise, rejectPromise) => {
+      impostorServer.on("error", rejectPromise);
+      impostorServer.listen({ host: "127.0.0.1", port: 0 }, () => resolvePromise(impostorServer.address().port));
+    });
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-reused-port",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchP777",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    try {
+      await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+        cwd: rtRepo,
+        env: cleanSeatEnv({
+          HOME: rtHome,
+          BOARD_URL: boardUrl,
+          BOARD_TOKEN: "test-token",
+          AGENT_KIT_BOARD_MJS: BOARD_MJS,
+          AGENT_KIT_SEAT: "rm-reused-port",
+          AGENT_KIT_ROLE: "dev",
+          AGENT_KIT_RUNTIME: "grok",
+          AGENT_KIT_LAUNCH_ID: "launchP777",
+          AGENT_KIT_LAUNCHER_PORT: String(impostorPort),
+          GROK_HOOK_EVENT: "SessionEnd",
+        }),
+      });
+    } finally {
+      await new Promise((r) => impostorServer.close(r));
+    }
+    const reusedPortRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-reused-port" && !m.re,
+    );
+
+    // Unrelated live PID (wrong AGENT_KIT_LAUNCHER_START, no port) must NOT suppress fallback checkout.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-reused-pid",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchR666",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    await execFileAsync(process.execPath, [join(REPO_DIR, "hooks", "runtime-session-end.mjs")], {
+      cwd: rtRepo,
+      env: cleanSeatEnv({
+        HOME: rtHome,
+        BOARD_URL: boardUrl,
+        BOARD_TOKEN: "test-token",
+        AGENT_KIT_BOARD_MJS: BOARD_MJS,
+        AGENT_KIT_SEAT: "rm-reused-pid",
+        AGENT_KIT_ROLE: "dev",
+        AGENT_KIT_RUNTIME: "grok",
+        AGENT_KIT_LAUNCH_ID: "launchR666",
+        AGENT_KIT_LAUNCHER_PID: String(process.pid),
+        AGENT_KIT_LAUNCHER_START: "Thu Jan  1 00:00:00 1970",
+        GROK_HOOK_EVENT: "SessionEnd",
+      }),
+    });
+    const reusedPidRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-reused-pid" && !m.re,
+    );
+
+    // (d) Bidirectional atomic CAS races:
+    // (d1) Checkout race: launch B reclaims card right before launch A's checkout label write.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-cas-race",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA001",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const casRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-cas-race" && !m.re,
+    );
+    mock.setOnBeforeLabel(({ msg }) => {
+      if (msg.id === casRoot.id) {
+        msg.labels.launch_id = "launchB002";
+      }
+    });
+    const casCheckoutOut = await runBoard(rtHome, [
+      "checkout",
+      "stale A closing",
+      "--if-open",
+      "--seat",
+      "rm-cas-race",
+      "--expect-launch",
+      "launchA001",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const casReplies = [...mock.messages.values()].filter((m) => m.channel === rtChan && m.re === casRoot.id);
+
+    // (d2) Reverse checkin race: launch A closes card right before launch B's takeover label write.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-cas-checkin",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA100",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const casCheckinOldRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-cas-checkin" && !m.re,
+    );
+    mock.setOnBeforeLabel(({ msg }) => {
+      if (msg.id === casCheckinOldRoot.id) {
+        msg.labels.state = "off";
+        msg.labels.closed = "true";
+      }
+    });
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-cas-checkin",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchB200",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const casCheckinRoots = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-cas-checkin" && !m.re,
+    );
+    const casCheckinFreshRoot = casCheckinRoots.find((m) => m.id !== casCheckinOldRoot.id);
+
+    // (d3) Competing open checkin race: launch B takes over card before launch C's non-guarded
+    // checkin label write -> C gets 409, skips without replying, editing, or rewriting local cache.
+    await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-cas-compete",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchA300",
+      "--project",
+      "rt-mock-repo",
+    ]);
+    const casCompeteRoot = [...mock.messages.values()].find(
+      (m) => m.channel === rtChan && m.labels?.seat === "rm-cas-compete" && !m.re,
+    );
+    const casCompeteTf = join(rtHome, "dev", "handoffs", "rt-mock-repo", "board", "rm-cas-compete.json");
+    rmSync(casCompeteTf, { force: true });
+    mock.setOnBeforeLabel(({ msg }) => {
+      if (msg.id === casCompeteRoot.id) {
+        msg.labels.launch_id = "launchB400";
+        msg.text = "winner B card text";
+      }
+    });
+    const casCompeteOut = await runBoard(rtHome, [
+      "checkin",
+      "--seat",
+      "rm-cas-compete",
+      "--role",
+      "dev",
+      "--runtime",
+      "grok",
+      "--launch-id",
+      "launchC500",
+      "--project",
+      "rt-mock-repo",
+      "--json",
+    ]);
+    const casCompeteJson = JSON.parse(casCompeteOut.trim());
+    const casCompeteReplies = [...mock.messages.values()].filter(
+      (m) => m.channel === rtChan && m.re === casCompeteRoot.id,
+    );
+
+    check("runtime hooks deduplicate slow startup/trust prompts, repair missing cache without overwriting state, recover killed launchers, and guard checkin/checkout with bidirectional CAS", () => {
+      assert.match(probeText, /SURVIVED=yes/, "threadFile must survive live SessionEnd and /clear SessionStart");
+      assert.equal(probeRepairedState, "blocked", "missing-cache same-launch SessionStart must repair local cache and preserve blocked state");
+      assert.equal(launcherPortStillOpen, false, "seat-launch must close its loopback liveness port on exit");
+      assert.equal(existsSync(probeTfPath), false, "seat-launch exit checkout must remove threadFile");
+      assert.equal(existsSync(dedupeHandoff), false, "seat-launch exit checkout must archive local handoff");
+      assert.equal(dedupeRoots.length, 1, "rm-grok-dedupe must have exactly one root card");
+      assert.equal(dedupeRoot.labels.state, "off");
+      assert.equal(dedupeRoot.labels.closed, "true");
+      assert.equal(dedupeRoot.labels.runtime, "grok");
+      const checkinReplies = dedupeReplies.filter((m) => /checked in/i.test(m.text));
+      const closedReplies = dedupeReplies.filter((m) => /session closed/i.test(m.text));
+      assert.equal(checkinReplies.length, 0, "slow Grok SessionStart, /clear, and missing-cache repair must not post duplicate checked-in replies");
+      assert.equal(closedReplies.length, 1, "live seat-launch + Grok SessionEnd must emit exactly one session-closed reply");
+
+      const parsedAgy = JSON.parse(agyTrustOut);
+      assert.match(parsedAgy?.injectSteps?.[0]?.systemMessage?.systemMessage || "", /rm-agy-trust/);
+      assert.equal(agyRepliesAfter, agyRepliesBefore, "slow Antigravity SessionStart after trust prompt must not post a duplicate checked-in reply");
+      assert.equal(agyRootsAfterOvernight.length, 2, "overnight mtime must allow next-day rollover check-in");
+      assert.equal(agyOpenRootsAfterOff.length, 1, "remote+local state=off must trigger SessionStart to create one fresh open root");
+      const parsedBadAgy = JSON.parse(agyBadLaunchOut);
+      assert.match(parsedBadAgy?.injectSteps?.[0]?.systemMessage?.systemMessage || "", /rm-agy-badid/);
+      assert.equal(agyBadIdRoots.length, 0, "whitespace/malformed AGENT_KIT_LAUNCH_ID in runtime-session-start must skip Board writes while keeping injectSteps");
+
+      assert.equal(stayedOpenOnBadId, true, "malformed or whitespace-only AGENT_KIT_LAUNCH_ID in runtime-session-end must fail closed");
+      assert.equal(deadRoot.labels.state, "off", "dead launcher port must fall back to remote SessionEnd checkout even when local threadFile is missing");
+      assert.equal(deadRoot.labels.closed, "true");
+      assert.equal(deadRepliesAfterFallback, 1);
+      assert.equal(deadRepliesAfterSecond, 1, "late SessionEnd after remote closure must be a no-op");
+      assert.equal(reusedPortRoot.labels.closed, "true", "unrelated live server reusing launcher port must not suppress fallback SessionEnd checkout");
+      assert.equal(reusedPidRoot.labels.closed, "true", "unrelated live PID with mismatched start stamp must not suppress fallback SessionEnd checkout");
+
+      assert.match(casCheckoutOut, /already closed or reclaimed by another session; skipping checkout/);
+      assert.equal(casRoot.labels.launch_id, "launchB002", "atomic CAS checkout must leave launch B in control");
+      assert.equal(casRoot.labels.closed, undefined, "atomic CAS checkout must not close launch B's card");
+      assert.equal(casReplies.length, 0, "lost CAS checkout must not post a spurious session-closed reply");
+
+      assert.equal(casCheckinOldRoot.labels.closed, "true", "reverse CAS checkin race must leave A's freshly closed card closed");
+      assert.equal(casCheckinOldRoot.labels.state, "off", "reverse CAS checkin race must not overwrite A's closed card back to working");
+      assert.ok(casCheckinFreshRoot, "reverse CAS checkin race must create a fresh open root for launch B");
+      assert.equal(casCheckinFreshRoot.labels.launch_id, "launchB200");
+      assert.equal(casCheckinFreshRoot.labels.state, "working");
+
+      assert.equal(casCompeteJson.ok, false, "losing competing checkin must report ok: false");
+      assert.equal(casCompeteJson.skipped, true, "losing competing checkin must report skipped: true");
+      assert.equal(casCompeteRoot.labels.launch_id, "launchB400", "losing competing checkin must leave winner B in control");
+      assert.equal(casCompeteRoot.text, "winner B card text", "losing competing checkin must not edit winner B's card");
+      assert.equal(casCompeteReplies.length, 0, "losing competing checkin must not post a spurious checked-in reply");
+      assert.equal(existsSync(casCompeteTf), false, "losing competing checkin must not write stale local threadFile");
     });
   }
 
@@ -3024,8 +3600,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
         [join(REPO_DIR, "hooks", "runtime-session-start.mjs")],
         {
           cwd: slBoardRepo,
-          env: {
-            ...process.env,
+          env: cleanSeatEnv({
             HOME: grokHookHome,
             BOARD_URL: localUrl,
             AGENT_KIT_BOARD_MJS: BOARD_MJS,
@@ -3034,7 +3609,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
             AGENT_KIT_RUNTIME: "grok",
             AGENT_KIT_CHECKIN_AT: String(Date.now() - 60_000),
             GROK_HOOK_EVENT: "SessionStart",
-          },
+          }),
         },
       );
       const grokOpenRead = JSON.parse(
@@ -3047,8 +3622,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
         [join(REPO_DIR, "hooks", "runtime-session-end.mjs")],
         {
           cwd: slBoardRepo,
-          env: {
-            ...process.env,
+          env: cleanSeatEnv({
             HOME: grokHookHome,
             BOARD_URL: localUrl,
             AGENT_KIT_BOARD_MJS: BOARD_MJS,
@@ -3056,7 +3630,7 @@ printf 'SEAT=%s\nROLE=%s\nRUNTIME=%s\nCHECKIN_AT=%s\nARG1=%s\n' "$AGENT_KIT_SEAT
             AGENT_KIT_ROLE: "dev",
             AGENT_KIT_RUNTIME: "grok",
             GROK_HOOK_EVENT: "SessionEnd",
-          },
+          }),
         },
       );
       const grokClosedRead = JSON.parse(

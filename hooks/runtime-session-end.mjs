@@ -1,12 +1,23 @@
 #!/usr/bin/env node
 // SessionEnd hook for non-Claude interactive runtimes that support it (Grok Build `grok`).
 //
-// Installed globally into ~/.grok/hooks/agent-kit.json.
-// Closes the seat's open Board thread with `--if-open` (idempotent alongside
-// `seat-launch.mjs`'s exit trap). Silent no-op when AGENT_KIT_SEAT is not set.
-// Always fail-open (exits 0 on any error).
+// Installed globally into ~/.grok/hooks/agent-kit.json (verified 2026-12-15:
+// https://docs.grok.com/build/features/hooks).
+//
+// Coordinates with `seat-launch.mjs`:
+//   - When launched via `seat --runtime grok`, `seat-launch.mjs` exposes an OS-lifetime loopback
+//     liveness socket (`AGENT_KIT_LAUNCHER_PORT`, or process start stamp fallback
+//     `AGENT_KIT_LAUNCHER_PID` + `AGENT_KIT_LAUNCHER_START`) and owns single-shot
+//     `board.mjs checkout` on process exit (and archives local handoff).
+//     Skipping here while that parent launcher is alive prevents duplicate "session closed"
+//     replies on `/exit` and avoids closing the thread mid-pane on `/clear`.
+//   - Falls back to `board.mjs checkout --if-open --keep-handoff` when launched directly without
+//     `seat-launch.mjs`, or after a SIGKILLed launcher (guarded by atomic CAS on `launch_id` +
+//     `closed` whenever `AGENT_KIT_LAUNCH_ID` is set), even if the local thread cache went missing.
+//   - Silent no-op when AGENT_KIT_SEAT is not set. Always fail-open (exits 0 on any error).
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -78,9 +89,93 @@ if (!seat || !VALID_SEAT.test(seat) || process.env.AGENT_KIT_NO_BOARD === "1") q
 
 const rawRole = String(process.env.AGENT_KIT_ROLE || "").trim().toLowerCase();
 const role = VALID_ROLE.test(rawRole) ? rawRole : "session";
-const rawLaunchId = String(process.env.AGENT_KIT_LAUNCH_ID || "").trim();
-const launchId = VALID_LAUNCH_ID.test(rawLaunchId) ? rawLaunchId : "";
+const hasLaunchIdEnv = Object.prototype.hasOwnProperty.call(process.env, "AGENT_KIT_LAUNCH_ID");
+const rawLaunchId = hasLaunchIdEnv ? String(process.env.AGENT_KIT_LAUNCH_ID).trim() : "";
+// Fail closed on any supplied launch ID (including empty/whitespace-only) that is invalid,
+// instead of silently dropping --expect-launch and running an unguarded checkout.
+if (hasLaunchIdEnv && !VALID_LAUNCH_ID.test(rawLaunchId)) quiet();
+const launchId = hasLaunchIdEnv ? rawLaunchId : "";
 const runtime = normalizeRuntime(process.env.AGENT_KIT_RUNTIME) || "grok";
+
+function probeLauncherPort(port, expectedLaunchId, timeoutMs = 200) {
+  return new Promise((resolvePromise) => {
+    let done = false;
+    let raw = "";
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try {
+        socket.destroy();
+      } catch {
+        // Already closed.
+      }
+      resolvePromise(ok);
+    };
+    const socket = createConnection({ host: "127.0.0.1", port });
+    socket.setEncoding("utf8");
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.includes("\n") || raw.length >= 128) {
+        const token = raw.split(/\r?\n/, 1)[0].trim();
+        finish(Boolean(token && (!expectedLaunchId || token === expectedLaunchId)));
+      }
+    });
+    socket.on("end", () => {
+      const token = raw.split(/\r?\n/, 1)[0].trim();
+      finish(Boolean(token && (!expectedLaunchId || token === expectedLaunchId)));
+    });
+    socket.on("error", () => finish(false));
+  });
+}
+
+function isLiveLauncherByStartStamp(rawPid, rawStart) {
+  const s = String(rawPid || "").trim();
+  const expectedStart = String(rawStart || "").trim();
+  if (!/^[1-9][0-9]*$/.test(s) || !expectedStart) return false;
+  const pid = Number(s);
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try {
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "stat=,lstart="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1_000,
+    });
+    if (res.status !== 0 || typeof res.stdout !== "string") return false;
+    const line = res.stdout.trim();
+    const firstSpace = line.search(/\s/);
+    if (firstSpace <= 0) return false;
+    const stat = line.slice(0, firstSpace).trim().toUpperCase();
+    const lstart = line.slice(firstSpace).trim();
+    if (!stat || stat.startsWith("Z")) return false;
+    return lstart === expectedStart;
+  } catch {
+    return false;
+  }
+}
+
+async function isLiveLauncher(rawPort, rawPid, rawStart, expectedLaunchId) {
+  const portStr = String(rawPort || "").trim();
+  if (portStr) {
+    if (!/^[1-9][0-9]*$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return false;
+    return await probeLauncherPort(port, expectedLaunchId);
+  }
+  return isLiveLauncherByStartStamp(rawPid, rawStart);
+}
+
+// If `seat-launch.mjs` is alive for this exact launch, let its exit trap own the single checkout reply.
+if (
+  await isLiveLauncher(
+    process.env.AGENT_KIT_LAUNCHER_PORT,
+    process.env.AGENT_KIT_LAUNCHER_PID,
+    process.env.AGENT_KIT_LAUNCHER_START,
+    launchId,
+  )
+) {
+  quiet();
+}
 
 function resolveCwd() {
   const candidates = [
