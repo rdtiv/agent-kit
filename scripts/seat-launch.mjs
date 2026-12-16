@@ -321,7 +321,7 @@ export function buildPrimePrompt({ role, seat, runtime = "claude", noBoard = fal
   const channelFlag = role === "ops" ? " --channel agent-kit/status" : "";
   const checkinCmd = `uv run python ~/.claude/scripts/board.py checkin${channelFlag}`;
   const fetchCmd = `uv run python ~/.claude/scripts/board.py fetch-handoff${channelFlag}`;
-  const statusCmd = `uv run python ~/.claude/scripts/board.py status${channelFlag} <working|blocked|done> "<line>"`;
+  const statusCmd = `uv run python ~/.claude/scripts/board.py status${channelFlag} <working|paused|blocked|done> "<line>"`;
   let tail;
   if (role === "cos") {
     tail = noBoard

@@ -96,7 +96,7 @@ Checking a seat out moves its handoff to `closed/`, so the folder holds only ope
 
 **Board check-in and seat inbox.** Every seat checks in on its repo's channel, `<repo>/status`, when it
 starts (`board.py checkin`, backed by `board.mjs` and the pinned `@vercel/board@0.81.0` SDK),
-posts its state there, and checks out when it is closed. Check-in automatically creates the
+posts its state there (`working`, `paused`, `blocked`, `done`, `handoff`, or `off`), and checks out when it is closed. Use `paused` when intentionally parking mid-task (for travel or interruption) so the seat stays open without overloading `handoff` or triggering stale-`working` alerts. Check-in automatically creates the
 channel if missing and resumes any open thread for that seat across Mini and Air. Nested
 profile paths (`<repo>/<seat>`, up to 128 chars) are supported natively while local thread
 caches and handoffs stay flat (`<repo>--<seat>.md`). The thread's root post is the seat's

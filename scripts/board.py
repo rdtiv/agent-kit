@@ -6,7 +6,7 @@ then delegates to `node <dir>/board.mjs`. Always exits 0 so Board trouble never
 blocks a seat.
 
 Usage: uv run python ~/.claude/scripts/board.py checkin
-       uv run python ~/.claude/scripts/board.py status <working|blocked|done|handoff> "<line>"
+       uv run python ~/.claude/scripts/board.py status <working|paused|blocked|done|handoff> "<line>"
        uv run python ~/.claude/scripts/board.py checkout ["<line>"]
        uv run python ~/.claude/scripts/board.py fetch-handoff [--force] [--stdout]
        uv run python ~/.claude/scripts/board.py inbox [--unread] [--wait <dur>] [--after <cursor>] [--mark-read <id>] [--limit <n>] [--json]
