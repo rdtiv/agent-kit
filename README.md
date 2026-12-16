@@ -285,7 +285,7 @@ cos reads its charter. With a handoff it picks up where it left off; without one
 the situation, sets up what the project lacks, and opens the first team, starting with
 itself and one dev.
 
-**2. Seats come and go through cos.** cos opens each seat in its own Herdr tab with
+**2. Seats come and go through cos.** cos opens each seat in its own Herdr tab (`herdr tab create`, never a sibling split pane inside `cos`) with
 `seat <role>` (such as `seat dev`, `seat dev2`, `seat review`) or
 `claude --agent <role> -n <seat>`, hands it
 a brief, and reports to the
@@ -300,10 +300,21 @@ seat dev ap-dev2 --runtime grok          # interactive `grok --rules "<rules>"`,
 
 `seat` exports `AGENT_KIT_SEAT`, `AGENT_KIT_ROLE`, and `AGENT_KIT_RUNTIME` for that Herdr
 pane, checks the seat in on Board with `runtime=gemini|grok`, launches the interactive TUI
-(never headless `-p`), and runs idempotent `board.mjs checkout --if-open` when the session
+(never headless `-p`), and runs single-shot `board.mjs checkout --if-open` when the session
 exits. Global hooks in `~/.gemini/config/hooks.json` and `~/.grok/hooks/agent-kit.json` plus
 global rules in `~/.gemini/config/rules/agent-kit-board.md` and
 `~/.grok/rules/agent-kit-board.md` preserve seat identity across `/new` and `/clear` resets.
+Hook and rule paths verified 2026-12-15 against first-party docs: Antigravity CLI keeps
+preferences in `~/.gemini/antigravity-cli/settings.json` (which explicitly ignores hooks)
+and loads global hooks from `~/.gemini/config/hooks.json`
+([Antigravity Hooks](https://antigravity.google/docs/hooks/)) and global modular rules from
+`~/.gemini/config/rules/*.md` ([Antigravity Rules](https://antigravity.google/docs/rules));
+Antigravity exposes `SessionStart` (and per-turn `Stop`) with no `SessionEnd` event, so
+checkout relies on `seat`'s exit/signal trap and `board.py sweep` for hard-killed panes.
+Grok Build loads personal hooks from `~/.grok/hooks/*.json`
+([Grok Build Hooks](https://docs.grok.com/build/features/hooks)) and supports both
+`SessionStart` and `SessionEnd` (with `runtime-session-end.mjs` deferring to a live `seat`
+launcher to avoid duplicate `"session closed"` replies).
 Before a `/clear` in Claude, a seat runs `/handoff`; the fresh session runs `/ready`.
 
 **3. Solo work** is a plain session in the dev role, in its own worktree:
@@ -373,8 +384,8 @@ Small conversational work needs none of this: plain prompting is fine.
 | `~/.claude/hooks/git-destruction-guard.mjs` | Denies `reset --hard`, `clean -f` (not `-n`/`--dry-run`), `checkout .`, `checkout <ref> -- <path>`, non-staged `restore`, `stash drop` outside `.claude/worktrees/` and scratch paths. Strips quoted text and heredoc bodies, tracks `cd <safe-path> &&`, and anchors on git subcommands |
 | `~/.claude/hooks/after-compaction.mjs` | After a compaction, points the seat at its handoff and its role's charter |
 | `~/.claude/hooks/board-reminder.mjs` | `Stop` hook: reminds an active seat at most once an hour when it did real work without posting to Board (silent when Board is unconfigured or inside Grok Build) |
-| `~/.claude/hooks/runtime-session-start.mjs` | `SessionStart` hook for Antigravity (`agy`) and Grok Build (`grok`): re-checks in named seats after `/new`/`/clear` and injects seat/charter context in Antigravity |
-| `~/.claude/hooks/runtime-session-end.mjs` | `SessionEnd` hook for Grok Build (`grok`): idempotently closes the seat's open Board thread (`checkout --if-open`) |
+| `~/.claude/hooks/runtime-session-start.mjs` | `SessionStart` hook for Antigravity (`agy`) and Grok Build (`grok`): suppresses duplicate same-day check-ins when the launch thread is already open, re-checks in after closure or overnight rollover, and injects seat/charter context in Antigravity |
+| `~/.claude/hooks/runtime-session-end.mjs` | `SessionEnd` hook for Grok Build (`grok`): defers to a live `seat` launcher (preventing duplicate `"session closed"` replies) and falls back to `checkout --if-open` (guarded by atomic CAS on `launch_id` + `closed` when `AGENT_KIT_LAUNCH_ID` is set) when launched directly or after a killed launcher |
 | `~/.claude/workflows/` | Dynamic workflows the harness discovers by name, currently `code-review-pinned.js`. **Shared ground:** only files carrying the `agent-kit-owned` marker on line 1 (or the older `claude-infra-owned`) are ever overwritten |
 | `~/.claude/settings.json` | Claude Code hook wiring, merged into whatever is already there |
 | `~/.gemini/config/hooks.json` | Antigravity CLI hook wiring (`"agent-kit"` entry merged non-destructively, preserving operator hooks) |
@@ -427,7 +438,7 @@ own review gate.
 ./verify.sh          # also run automatically by ./install.sh
 ```
 
-253 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
+255 checks: the git guard's behavior matrix, the after-compaction hook, every helper agent
 pinning both its model and effort, install and rule propagation (including idempotency,
 the retirement of what earlier versions installed, and the migration from older
 layouts), `setup-prompt.md` matching a fresh generation, every script a charter names

@@ -5,6 +5,25 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Fail fast before mutating $HOME if a runnable `node` is missing from PATH (common
+# over non-interactive SSH on macOS where Homebrew is not on the default PATH).
+has_runnable_node() {
+  command -v node >/dev/null 2>&1 && node --version >/dev/null 2>&1
+}
+if ! has_runnable_node && [ -z "${AGENT_KIT_NO_PATH_PROBE:-}" ]; then
+  for candidate in /opt/homebrew/bin /usr/local/bin; do
+    if [ -f "$candidate/node" ] && [ -x "$candidate/node" ] && "$candidate/node" --version >/dev/null 2>&1; then
+      PATH="$candidate:$PATH"
+      export PATH
+      break
+    fi
+  done
+fi
+if ! has_runnable_node; then
+  echo "install: FAILED — node not found on PATH (over non-interactive SSH, run in a login shell or add node to PATH)." >&2
+  exit 1
+fi
+
 # Marker claiming a workflow file as installer-owned. See the workflows/ block below.
 WF_MARKER="^// (agent-kit|claude-infra)-owned"   # the old name still counts, so files installed before the rename are updated
 

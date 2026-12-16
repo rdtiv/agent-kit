@@ -1231,8 +1231,8 @@ echo "$SEAT_PY_OUT" | grep -q 'seat: ap-review2' \
   || bad "seat.py env fallback output wrong: $SEAT_PY_OUT"
 
 # 4. runtime-session-start.mjs emits Antigravity injectSteps JSON and stays silent when unset.
-AGY_HOOK_OUT=$(cd "$SL_REPO" && env HOME="$SL_HOME2" AGENT_KIT_SEAT="ap-review2" AGENT_KIT_ROLE="review" AGENT_KIT_RUNTIME="gemini" AGENT_KIT_CHECKIN_AT="$(node -e 'console.log(Date.now())')" node "$DIR/hooks/runtime-session-start.mjs")
-UNSET_HOOK_OUT=$(cd "$SL_REPO" && env -u AGENT_KIT_SEAT -u AGENT_KIT_ROLE -u AGENT_KIT_RUNTIME HOME="$SL_HOME2" node "$DIR/hooks/runtime-session-start.mjs")
+AGY_HOOK_OUT=$(cd "$SL_REPO" && env -u AGENT_KIT_LAUNCH_ID -u AGENT_KIT_LAUNCHER_PID -u AGENT_KIT_LAUNCHER_PORT -u AGENT_KIT_LAUNCHER_START -u AGENT_KIT_LAUNCHER_LOCK -u AGENT_KIT_THREAD_FILE -u GROK_HOOK_EVENT -u GROK_WORKSPACE_ROOT HOME="$SL_HOME2" AGENT_KIT_NO_BOARD=1 AGENT_KIT_SEAT="ap-review2" AGENT_KIT_ROLE="review" AGENT_KIT_RUNTIME="gemini" AGENT_KIT_CHECKIN_AT="$(node -e 'console.log(Date.now())')" node "$DIR/hooks/runtime-session-start.mjs")
+UNSET_HOOK_OUT=$(cd "$SL_REPO" && env -u AGENT_KIT_SEAT -u AGENT_KIT_ROLE -u AGENT_KIT_RUNTIME -u AGENT_KIT_LAUNCH_ID -u AGENT_KIT_LAUNCHER_PID -u AGENT_KIT_LAUNCHER_PORT -u AGENT_KIT_LAUNCHER_START -u AGENT_KIT_LAUNCHER_LOCK -u AGENT_KIT_THREAD_FILE -u GROK_HOOK_EVENT -u GROK_WORKSPACE_ROOT HOME="$SL_HOME2" node "$DIR/hooks/runtime-session-start.mjs")
 node -e '
   const out = JSON.parse(process.argv[1]);
   const msg = out?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
@@ -1313,6 +1313,30 @@ else
     && ok "seat-launch.mjs blocks headless non-Claude flags and propagates --no-board" \
     || bad "seat-launch.mjs --no-board plan wrong: $NOBOARD_JSON"
 fi
+
+# 9. install.sh fails fast before mutating $HOME when node is not on PATH.
+NO_NODE_HOME="$SCRATCH/no-node-home"
+NO_NODE_BIN="$SCRATCH/no-node-bin"
+mkdir -p "$NO_NODE_HOME" "$NO_NODE_BIN"
+for tool in bash sh dirname; do
+  tp="$(command -v "$tool" 2>/dev/null || true)"
+  [ -n "$tp" ] && [ -x "$tp" ] && ln -sf "$tp" "$NO_NODE_BIN/$tool"
+done
+if AGENT_KIT_NO_PATH_PROBE=1 AGENT_KIT_SKIP_VERIFY=1 AGENT_KIT_SKIP_NPM=1 HOME="$NO_NODE_HOME" PATH="$NO_NODE_BIN" "$NO_NODE_BIN/bash" "$DIR/install.sh" >"$SCRATCH/no-node.log" 2>&1; then
+  bad "install.sh exited 0 without node on PATH"
+elif [ -d "$NO_NODE_HOME/.claude" ]; then
+  bad "install.sh created ~/.claude before failing on missing node"
+else
+  grep -qi "node not found" "$SCRATCH/no-node.log" \
+    && ok "install.sh fails fast without mutating HOME when node is missing" \
+    || bad "install.sh missing-node error unclear: $(cat "$SCRATCH/no-node.log")"
+fi
+
+# 10. charters/cos.md explicitly mandates new Herdr tabs (never split panes) for seats.
+grep -q "herdr tab create" "$DIR/charters/cos.md" \
+  && grep -qi "never.*split pane" "$DIR/charters/cos.md" \
+  && ok "charters/cos.md requires separate Herdr tabs (never split panes) for seats" \
+  || bad "charters/cos.md must mandate herdr tab create and forbid split panes"
 
 # ---------------------------------------------------------------------------
 printf '\n'
